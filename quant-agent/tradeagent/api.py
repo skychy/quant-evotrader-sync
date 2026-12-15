@@ -28,11 +28,6 @@ from . import allocator, backtest, keystore, scoring
 from .config import Config, SlotCfg, StrategyCfg, sym_key
 from .engine import Engine
 
-try:  # 预热 evolve 挂载桥：主线程完成模块初始化，避免首请求并发半初始化
-    from .evolve import bridge  # noqa: F401
-except Exception:  # noqa: BLE001 - 预热失败不阻断控制台启动，首请求会惰性重试
-    pass
-
 log = logging.getLogger(__name__)
 
 WEBUI_DIR = Path(__file__).resolve().parent / "webui"
@@ -513,10 +508,14 @@ def make_handler(engine: Engine, cfg: Config):
                 self._send_file(WEBUI_DIR / path.lstrip("/"))
                 return
             if path == "/evolve":
-                self._send_file(WEBUI_DIR / "evolve.html")
-                return
-            if path in ("/evolve.js", "/evolve.css"):
-                self._send_file(WEBUI_DIR / path.lstrip("/"))
+                # 进化交易控制台已迁移到独立服务 EvoTrader v2（8777）。
+                # 302 跳到 evolve_base_url（默认局域网可达，不能写 127.0.0.1）。
+                _evo_base = getattr(cfg, "api", None)
+                _evo_url = (getattr(_evo_base, "evolve_base_url", None)
+                            or "http://192.168.1.10:8777")
+                self.send_response(302)
+                self.send_header("Location", _evo_url)
+                self.end_headers()
                 return
             # vendor/：第三方前端库（lightweight-charts 等），本地部署不依赖 CDN。
             # 只放行 vendor/ 一层目录下的文件，防路径穿越。
@@ -547,11 +546,13 @@ def make_handler(engine: Engine, cfg: Config):
                     self._send(401, {"error": "token invalid"})
                     return
                 if path.startswith("/api/evolve/"):
-                    from .evolve.bridge import get_route_request
-                    code, payload = get_route_request()(
-                        "GET", path, qs, None,
-                        config_path=getattr(cfg, "_config_path", "config.yaml"))
-                    self._send(code, payload)
+                    # 进化控制台已迁移到 8777；此路由 410 Gone 并告知新地址。
+                    _evo_base = getattr(cfg, "api", None)
+                    _evo_url = (getattr(_evo_base, "evolve_base_url", None)
+                                or "http://192.168.1.10:8777")
+                    self._send(410, {"ok": False,
+                                     "error": "moved_to_evotrader",
+                                     "url": _evo_url})
                     return
                 if path == "/api/state":
                     self._send(200, engine.snapshot())
@@ -719,11 +720,13 @@ def make_handler(engine: Engine, cfg: Config):
                 return
             body = self._body()
             if path.startswith("/api/evolve/"):
-                from .evolve.bridge import get_route_request
-                code, payload = get_route_request()(
-                    "POST", path, None, body,
-                    config_path=getattr(cfg, "_config_path", "config.yaml"))
-                self._send(code, payload)
+                # 进化控制台已迁移到 8777；POST 同样 410 Gone。
+                _evo_base = getattr(cfg, "api", None)
+                _evo_url = (getattr(_evo_base, "evolve_base_url", None)
+                            or "http://192.168.1.10:8777")
+                self._send(410, {"ok": False,
+                                 "error": "moved_to_evotrader",
+                                 "url": _evo_url})
                 return
 
             if path == "/api/account/env":

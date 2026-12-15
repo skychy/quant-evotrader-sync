@@ -1,0 +1,76 @@
+# AGENTS.md — 项目基建与防踩坑规范
+
+> 本文件是 **Codex / AI 助手接手本项目时的强制阅读材料**。
+> 面向 192.168.1.10 服务器上的三套常驻服务，以及 WEEX 行情链路的关键约束。
+> 任何改动前先读本文件；违反红线会导致不可逆的实盘资金损失。
+
+---
+
+## 1. 三套常驻服务定位（服务器 192.168.1.10）
+
+| 端口 | 服务 | 配置 | 说明 |
+|------|------|------|------|
+| **8777** | EvoTrader v2 进化控制台 | `/opt/evotrader-v2` + `config-sim.yaml` | 基因进化 / 回测 / 控制台；systemd `evotrader.service`；uvicorn `web.server:app` |
+| **8787** | LiveOps 实盘控制台 | `/opt/quant-agent` + `config-live.yaml` | **实盘**（`sandbox: false`）；systemd `trade-agent-live.service` |
+| **8788** | LiveOps 模拟控制台 | `/opt/quant-agent-sim` + `config-sim.yaml` | **模拟盘**（`sandbox: true`）；systemd `trade-agent-sim.service` |
+
+- 三个服务都监听 `0.0.0.0`，通过局域网浏览器直接访问 `http://192.168.1.10:<port>/`。
+- **服务名（systemd）**：`evotrader.service`、`trade-agent-live.service`、`trade-agent-sim.service`。
+- 重启 live/sim **必须用 systemctl**，不要 kill+nohup（会与 `Restart=always` 竞态、丢凭证）。
+
+---
+
+## 2. WEEX 深度接口硬约束：`limit=200`
+
+- WEEX 行情 `depth` 接口 `/capi/v3/market/depth` **只接受 `limit=200`**，传更大值会返回 400 错误。
+- 代码实现见 `web/weex_feed.py` 的 `_get()`：深度 limit 被强制 clamp 到 200。
+- **改动时不得放开**这个上限；需要更深档位应另做多次请求聚合，而不是改 limit。
+
+---
+
+## 3. dnsfix.py — WEEX 出网 DNS 种子直连机制
+
+- `quant-agent/tradeagent/dnsfix.py` 为 WEEX 域名预置**种子 IP**（`dns_seed` 配置项），
+  绕过公共 DNS 污染 / 解析失败，保证出网行情稳定。
+- 种子 IP 在配置里通过 `exchange.dns_seed` 声明（见 `config-live.yaml` / `config-sim.yaml`）。
+- **改动规则**：WEEX 域名 IP 变更时更新 `dns_seed`，不要依赖公共 DNS 兜底。
+
+---
+
+## 4. 严禁开启默认实盘开关（红线）
+
+- `config-live.yaml` 的 `runtime.dry_run` 与 `runtime.strategy_enabled` 是实盘开关。
+- **红线**：
+  - 默认保持 `dry_run: true`（纸面模式）、`strategy_enabled: false`。
+  - **严禁**在未明确确认风控参数（`risk.max_leverage ≤ 5`、`risk_pct ≤ 2%`、
+    `max_margin_pct ≤ 25%`、`max_daily_drawdown ≤ 6%`）的情况下把 `dry_run` 改为 `false`。
+  - 把 `dry_run` 改回 `false`（恢复实盘）**必须**先跑 sim（8788）验证通过，
+    并经项目负责人明确确认后才允许。
+- 模拟盘（`config-sim.yaml`）的 `sandbox: true` 是隔离边界，**不得**改成 `false`。
+
+---
+
+## 5. 进化控制台路由（已迁移，勿回退）
+
+- `/evolve` 与 `/api/evolve/*` 在 `api.py`（8787/8788）已改为：
+  - `/evolve` → 302 重定向到 `api.evolve_base_url`（默认 `http://192.168.1.10:8777`）；
+  - `/api/evolve/*`（GET/POST）→ 410 Gone，JSON 带 `{"error":"moved_to_evotrader","url":...}`。
+- **不要**再改回 `from .evolve.bridge import get_route_request`——`tradeagent/evolve/` 子包已不存在，
+  那样会重新引入 500 错误。
+- `evolve_base_url` 默认值**不能写 `127.0.0.1`**（局域网浏览器访问 192.168.1.10:8787 时，
+  302 跳到 127.0.0.1 会跳到用户本地电脑）；默认用 `http://192.168.1.10:8777`。
+
+---
+
+## 6. 归档目录
+
+- `quant-agent/_archive/legacy-evolve/` 是历史遗留，**不参与开发 / 检索 / 测试**。
+- 新逻辑写到活跃包（`quant-agent/tradeagent/`、`evotrader-v2/`），不要在 `_archive/` 里继续开发。
+
+---
+
+## 7. Git 基线
+
+- 本仓库在 `work/handover/`，首次快照提交 `a7a1728`（pre-refactor）。
+- `.gitignore` 已排除 `__pycache__/`、`.env*`（保留 `.env.template`）、`*.parquet`、
+  `*.log`、`*.jsonl`、`data/`、`*.bak`、`*.png` 等运行产物与大数据。

@@ -167,6 +167,10 @@ class ApiCfg:
     host: str = "0.0.0.0"
     port: int = 8787
     token_env: str = "AGENT_API_TOKEN"
+    # 进化交易控制台已迁移到独立服务 EvoTrader v2（8777）。
+    # 注意：默认值不能写 127.0.0.1 —— 用户从局域网浏览器访问 192.168.1.10:8787，
+    # 若 302 跳到 127.0.0.1:8777 会跳到用户本地电脑。因此默认指向局域网可达地址。
+    evolve_base_url: str = "http://192.168.1.10:8777"
 
     @property
     def token(self) -> str:

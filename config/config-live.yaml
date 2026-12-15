@@ -73,6 +73,7 @@ api:
   host: 0.0.0.0
   port: 8787
   token_env: AGENT_API_TOKEN
+  evolve_base_url: http://192.168.1.10:8777
 portfolio:
   default_slot_risk: 0.01
   max_total_risk: 0.04
