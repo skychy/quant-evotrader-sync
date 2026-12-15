@@ -1397,6 +1397,8 @@ class EvolutionEngine:
 
     # ---------- 配置热更新 ----------
     def update_llm(self, *, base_url: str | None = None, model: str | None = None,
+                   fast_model: str | None = None,
+                   reasoning_model: str | None = None,
                    api_key: str | None = None, timeout_sec: int | None = None,
                    max_tokens: int | None = None, enabled: bool | None = None,
                    generate_per_round: int | None = None,
@@ -1411,6 +1413,11 @@ class EvolutionEngine:
             llm.base_url = str(base_url).strip()
         if model is not None:
             llm.model = str(model).strip()
+        # 快慢分级模型：空串=清除该槽位，回退主模型 model（向后兼容单模型配置）。
+        if fast_model is not None:
+            llm.fast_model = str(fast_model).strip()
+        if reasoning_model is not None:
+            llm.reasoning_model = str(reasoning_model).strip()
         if timeout_sec is not None:
             llm.timeout_sec = max(5, min(600, int(timeout_sec)))
         if max_tokens is not None:
@@ -1501,6 +1508,11 @@ class EvolutionEngine:
             "enabled": self.cfg.llm.enabled,
             "base_url": self.cfg.llm.base_url,
             "model": self.cfg.llm.model,
+            # 快慢分级槽位（空串=回退主模型）
+            "fast_model": self.cfg.llm.fast_model,
+            "reasoning_model": self.cfg.llm.reasoning_model,
+            "fast_model_effective": self.cfg.llm.resolve_model("fast"),
+            "reasoning_model_effective": self.cfg.llm.resolve_model("reasoning"),
             "timeout_sec": self.cfg.llm.timeout_sec,
             "max_tokens": self.cfg.llm.max_tokens,
             "has_key": bool(key),

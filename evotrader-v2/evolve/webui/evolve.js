@@ -386,6 +386,8 @@
   function fillLlmForm(llm) {
     $("in-base-url").value = llm.base_url || "";
     $("in-model").value = llm.model || "";
+    $("in-fast-model").value = llm.fast_model || "";
+    $("in-reasoning-model").value = llm.reasoning_model || "";
     $("in-timeout").value = llm.timeout_sec || 60;
     $("in-max-tokens").value = llm.max_tokens || 4096;
     $("in-per-round").value = (llm.generate_per_round === undefined
@@ -1069,7 +1071,8 @@
     $(id).addEventListener("input", markTouched(function (v) { liveTouched = v; }));
     $(id).addEventListener("change", markTouched(function (v) { liveTouched = v; }));
   });
-  ["in-base-url", "in-model", "in-timeout", "in-max-tokens", "in-per-round",
+  ["in-base-url", "in-model", "in-fast-model", "in-reasoning-model",
+   "in-timeout", "in-max-tokens", "in-per-round",
    "in-llm-enabled", "in-fb-enabled", "in-fb-name", "in-fb-base-url",
    "in-fb-model", "in-fb-timeout"].forEach(function (id) {
     $(id).addEventListener("input", markTouched(function (v) { llmTouched = v; }));
@@ -1123,6 +1126,8 @@
     var body = {
       base_url: $("in-base-url").value.trim(),
       model: $("in-model").value.trim(),
+      fast_model: $("in-fast-model").value.trim(),
+      reasoning_model: $("in-reasoning-model").value.trim(),
       timeout_sec: parseInt($("in-timeout").value, 10) || 60,
       max_tokens: parseInt($("in-max-tokens").value, 10) || 4096,
       enabled: $("in-llm-enabled").checked,

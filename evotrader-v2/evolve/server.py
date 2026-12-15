@@ -256,6 +256,8 @@ def dispatch_post(engine: EvolutionEngine, path: str, body: dict) -> tuple[int, 
             return 200, engine.update_llm(
                 base_url=body.get("base_url"),
                 model=body.get("model"),
+                fast_model=body.get("fast_model"),
+                reasoning_model=body.get("reasoning_model"),
                 api_key=body.get("api_key"),
                 timeout_sec=body.get("timeout_sec"),
                 max_tokens=body.get("max_tokens"),

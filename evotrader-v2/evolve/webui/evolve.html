@@ -237,6 +237,12 @@
         <label>主端点模型名
           <input id="in-model" placeholder="qwen2.5:14b" />
         </label>
+        <label>fast 模型（高频逐棒推演，低延迟；留空=回退主模型）
+          <input id="in-fast-model" placeholder="deepseek-v4.1-flash" />
+        </label>
+        <label>reasoning 模型（盘后复盘/基因变异，深推理；留空=回退主模型）
+          <input id="in-reasoning-model" placeholder="deepseek-v4.1" />
+        </label>
         <label>主端点 api_key（可选；留空=不修改）
           <input id="in-api-key" type="password" placeholder="本地服务通常留空" />
         </label>
