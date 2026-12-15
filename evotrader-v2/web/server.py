@@ -1,0 +1,278 @@
+"""实战看盘服务。启动：python -m web.server  然后打开 http://127.0.0.1:8777/
+
+只绑定 127.0.0.1。/replay/ 下是原来的回放器（viz 目录）。
+"""
+from __future__ import annotations
+import sys
+from uuid import uuid4
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from sim import config as C
+from sim.config import CYCLES
+# 看盘引擎依赖 pandas/numpy/pyarrow；缺失时降级为不可用，进化控制台不受影响
+try:
+    from web.card_browser import browse_cards
+    from web.live import LiveEngine, saved_market
+    _LIVE_IMPORT_ERR = ""
+except Exception as _exc:  # noqa: BLE001
+    browse_cards = None
+    LiveEngine = None
+    saved_market = None
+    _LIVE_IMPORT_ERR = f"{type(_exc).__name__}: {_exc}"
+
+STATIC = Path(__file__).resolve().parent / "static"
+VIZ = ROOT / "viz"
+PORT = 8777
+RUN_ID = uuid4().hex
+
+app = FastAPI(title="EvoTrader Live")
+manager = None
+engine = None
+LIVE_ERR = _LIVE_IMPORT_ERR
+if not LIVE_ERR:
+    try:
+        if C.MULTI_MARKET_ENABLED:
+            from web.markets import MarketManager
+            manager = MarketManager()
+        else:
+            symbol, interval, source = saved_market()
+            engine = LiveEngine(symbol, interval, source=source)
+    except Exception as _exc:  # noqa: BLE001
+        manager = None
+        engine = None
+        LIVE_ERR = f"{type(_exc).__name__}: {_exc}"
+
+
+def _live_unavailable():
+    return JSONResponse(
+        {"ok": False, "degraded": True,
+         "error": f"看盘引擎不可用（{LIVE_ERR}）；基因进化控制台在 /evolve 正常可用。"},
+        status_code=503)
+
+
+@app.on_event("startup")
+def _start():
+    import threading
+    tgt = manager or engine
+    if tgt is None:
+        return
+    threading.Thread(target=tgt.start, daemon=True).start()
+
+
+@app.on_event('shutdown')
+def _stop():
+    tgt = manager or engine
+    if tgt is not None:
+        tgt.stop()
+
+
+if manager is not None:
+    @app.get('/api/markets')
+    def api_markets():
+        return manager.list_markets()
+
+    @app.post('/api/markets')
+    async def api_add_markets(req: Request):
+        return await run_in_threadpool(manager.add, await req.json())
+
+    @app.post('/api/markets/{market_id}/select')
+    def api_select_market(market_id: str):
+        return manager.select(market_id)
+
+    @app.delete('/api/markets/{market_id}')
+    def api_remove_market(market_id: str):
+        return manager.remove(market_id)
+
+
+def _read(method, *args):
+    if manager is None and engine is None:
+        raise RuntimeError(LIVE_ERR or "看盘引擎不可用")
+    if manager is not None:
+        data = manager.read(method, *args)
+    else:
+        data = getattr(engine, method)(*args)
+        if method in ('state', 'get_config'):
+            data = dict(data, multi_market=False)
+    if method == 'state':
+        data['run_id'] = RUN_ID
+    return JSONResponse(data)
+
+
+@app.get("/")
+def index():
+    """根路径 = 进化交易控制台（8788 导航「进化交易」跳 8777/ 即见控制台）。"""
+    return FileResponse(_EVO_WEBUI / "evolve.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/watch")
+def watch():
+    """看盘页（自主进化交易 AI · 实战），从根路径迁出，保留原访问路径。"""
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/state")
+def api_state():
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return _read('state')
+
+
+@app.get("/api/bars")
+def api_bars():
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return _read('bars')
+
+
+@app.get("/api/heat")
+def api_heat(since: int = 0):
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return _read('heat_payload', since)
+
+
+@app.get("/api/trace")
+def api_trace():
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return _read('trace')
+
+
+@app.post("/api/toggle")
+def api_toggle(req: Request):
+    if manager is None and engine is None:
+        return _live_unavailable()
+    if manager is not None:
+        return JSONResponse(manager.toggle(req.headers.get('x-market-id')))
+    return JSONResponse({"paused": engine.toggle_pause()})
+
+
+@app.post("/api/switch")
+async def api_switch(req: Request):
+    if manager is None and engine is None:
+        return _live_unavailable()
+    body = await req.json()
+    if manager is not None:
+        return await run_in_threadpool(manager.set_config, body, req.headers.get('x-market-id'), switch_only=True)
+    return JSONResponse(engine.request_switch(body.get("symbol"), body.get("interval"), body.get("source")))
+
+
+@app.get("/api/config")
+def api_config():
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return _read('get_config')
+
+
+@app.post("/api/config")
+async def api_set_config(req: Request):
+    if manager is None and engine is None:
+        return _live_unavailable()
+    body = await req.json()
+    if manager is not None:
+        return await run_in_threadpool(manager.set_config, body, req.headers.get('x-market-id'))
+    result = engine.set_config(body)
+    if result.get('config') is not None:
+        result['config']['multi_market'] = False
+    return JSONResponse(result)
+
+
+@app.get("/api/experience-cards")
+def api_experience_cards(source: str = "backtest", cycle: str = CYCLES[0], page: int = Query(1, ge=1)):
+    if source not in ("backtest", "live") or cycle not in CYCLES:
+        return JSONResponse({"error": "无效的经验卡来源或市场周期"}, status_code=400)
+    return JSONResponse(browse_cards(source, cycle, page), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/qq/test")
+def api_qq_test(req: Request):
+    if manager is None and engine is None:
+        return _live_unavailable()
+    if req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return JSONResponse({"ok": False, "error": "请从 QQ 通知设置中发起测试"}, status_code=415)
+    target = manager.selected()[1] if manager is not None else engine
+    return JSONResponse(target.test_qq())
+
+
+@app.get("/api/stream")
+def api_stream():
+    """AI 实时分析：SSE 流式推送（思考 + 正文增量）。"""
+    if manager is None and engine is None:
+        return _live_unavailable()
+    return StreamingResponse((manager or engine).stream_events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+if VIZ.exists():
+    app.mount("/replay", StaticFiles(directory=VIZ, html=True), name="replay")
+
+
+# ==================== 基因进化控制台（evolve 包挂载） ====================
+# 复用 evolve/server.py 的 route_request，不重复实现业务逻辑。
+# evolve 引擎懒加载单例，工作目录由 config_path 推导（v2 项目内独立目录）。
+from evolve.server import route_request as _evo_route, WEBUI_DIR as _EVO_WEBUI
+
+# 控制台主配置（决定 evolve 复用哪份 exchange/qq 配置）：
+#   1) 环境变量 EVOLVE_CONSOLE_CONFIG（显式指定，优先级最高）
+#   2) 与控制台同机时的默认 sim 配置
+#   3) 本项目内 config.yaml（完全独立运行时自备）
+def _resolve_evo_config() -> Path:
+    import os as _os
+    env_path = _os.environ.get("EVOLVE_CONSOLE_CONFIG", "").strip()
+    if env_path and Path(env_path).exists():
+        return Path(env_path)
+    for cand in ("/etc/trade-agent/config-sim.yaml",
+                 "/etc/trade-agent/config.yaml"):
+        if Path(cand).exists():
+            return Path(cand)
+    return ROOT / "config.yaml"
+
+
+EVO_CONFIG_PATH = _resolve_evo_config()
+
+
+@app.get("/evolve")
+def evo_index():
+    return FileResponse(_EVO_WEBUI / "evolve.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/evolve/{fname}")
+def evo_asset(fname: str):
+    if fname not in ("evolve.js", "evolve.css"):
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+    return FileResponse(_EVO_WEBUI / fname)
+
+
+@app.get("/api/evolve/{rest:path}")
+def evo_get(rest: str, request: Request):
+    qs = {k: [v] for k, v in request.query_params.items()}
+    code, payload = _evo_route("GET", "/api/evolve/" + rest, qs, None,
+                               config_path=EVO_CONFIG_PATH)
+    return JSONResponse(payload, status_code=code)
+
+
+@app.post("/api/evolve/{rest:path}")
+async def evo_post(rest: str, request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    code, payload = await run_in_threadpool(
+        _evo_route, "POST", "/api/evolve/" + rest, {}, body if isinstance(body, dict) else {},
+        config_path=EVO_CONFIG_PATH)
+    return JSONResponse(payload, status_code=code)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

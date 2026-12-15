@@ -1,0 +1,475 @@
+# -*- coding: utf-8 -*-
+"""配置加载：所有可调参数集中在 config.yaml，代码里不出现魔法数字。"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default)
+
+
+# 资产类别（P0 crypto-first）：
+#   - "crypto" 是默认、当前唯一可交易类别；行为与改动前完全一致。
+#   - "stock" 只做「可区分、可隔离、可扩展」，P0 执行层强制停用/拒绝，不下单。
+VALID_ASSET_CLASSES = ("crypto", "stock")
+DEFAULT_ASSET_CLASS = "crypto"
+
+
+@dataclass
+class ExchangeCfg:
+    id: str = "weex"                 # weex | binance | okx | bybit | gate
+    market_type: str = "swap"        # spot | swap
+    symbol: str = "BTC/USDT:USDT"    # ccxt 统一符号；WEEX 原生用 BTCUSDT
+    # 交易所级资产类别默认值。旧配置没有该字段时自动得到 crypto。
+    asset_class: str = DEFAULT_ASSET_CLASS   # crypto | stock（stock 默认不可交易）
+    sandbox: bool = True             # 模拟盘开关，实盘前必须为 True 跑通
+    api_key_env: str = "EX_API_KEY"
+    api_secret_env: str = "EX_API_SECRET"
+    passphrase_env: str = "EX_PASSPHRASE"
+    base_url: str = "https://api-contract.weex.com"
+    # 模拟盘（合约仿真）域名。官方 2026-10-15 上线：
+    #   "Replace the production domain with https://api-sim.weex.com;
+    #    paths, request parameters, and signing rules remain the same."
+    # 同一个 API Key 在两套域名上都能用，账户也各自独立 —— 实盘 0 不代表
+    # 模拟盘 0，反之亦然。sandbox=True 时 broker 自动切到 sim_base_url。
+    # 留空 = 从 base_url 派生（api-contract.* → api-sim.*）。
+    # 不直接写死 api-sim，是为了让 base_url 指到本地假服务端时不被覆盖：
+    # 测试里的 mock 必须真的打本地端口，不能偷偷跳去生产模拟盘。
+    sim_base_url: str = ""
+    # 现货域名。留空则自动从 base_url 派生（api-contract.* → api-spot.*）。
+    # 测试要指到本地假服务端时必须显式填，因为派生规则认的是 api-contract 字样。
+    spot_base_url: str = ""
+    default_leverage: int = 5
+    default_leverage_sim: int = 400    # 模拟盘默认杠杆（独立于实盘）
+    # 出网代理。WEEX 的域名在国内被 DNS 污染，本机直连会超时。
+    # 留空 = 自动探测（Windows 系统代理 → 环境变量，且逐个探活）；
+    # 填 "direct" = 强制直连（配合 dns_seed 用，见下）。
+    proxy: str = ""
+    # DNS 种子：域名 → 真实 IP。WEEX 的 API 域名只是 DNS 被污染，IP 层没封，
+    # 拿到真实 IP 就能直连，不需要代理。留空则只靠系统解析。
+    # 例：{api-contract.weex.com: ["52.85.132.108"]}
+    dns_seed: dict[str, list[str]] = field(default_factory=dict)
+    # taker 手续费，单位 bps（万分之一）。用于成交明细拿不到时估算成本：
+    # 交易流水里的 fee 是「按这个费率估的」，不是真实扣款。WEEX 合约 taker 约 5bps。
+    taker_fee_bps: float = 5.0
+
+    @property
+    def api_key(self) -> str:
+        return _env(self.api_key_env)
+
+    @property
+    def api_secret(self) -> str:
+        return _env(self.api_secret_env)
+
+    @property
+    def passphrase(self) -> str:
+        return _env(self.passphrase_env)
+
+
+@dataclass
+class RiskCfg:
+    max_leverage: int = 10                # 最大杠杆上限（1~400，WEEX 支持到 400x），可在风控页调整
+    max_risk_per_trade: float = 0.02      # 单笔最大亏损 / 总权益
+    max_margin_pct: float = 0.25          # 单仓占用保证金 / 总权益
+    max_daily_drawdown: float = 0.06      # 日回撤熔断线
+    max_open_positions: int = 2
+    min_stop_pct: float = 0.004
+    max_stop_pct: float = 0.05
+    maintenance_margin_rate: float = 0.005
+    liq_buffer_pct: float = 0.002         # 止损必须离强平价至少这么远
+    protection_stop_pct: float = 0.02     # 兜底止损：持仓无保护单时自动补挂
+    signal_cooldown_sec: int = 300        # 同方向信号冷却，防止止损后立刻反手再进
+
+    # 利润锁定：赚够目标利润就把本金划回现货/理财，只用盈利部分继续跑
+    profit_lock_enabled: bool = False      # 默认关闭，避免影响现有用户
+    profit_lock_principal: float = 50.0    # 初始本金（USDT）
+    profit_lock_target: float = 50.0       # 目标利润（USDT），赚够就把本金划走
+    profit_lock_to_account: str = "SPOT"   # 划到 SPOT（现货）或 FUNDING（理财）
+    # 每日亏损限额（USDT，0=不限，默认关闭）：当日已实现净亏损达到该值后
+    # 停止开新仓（不砍已有持仓，止损仍生效）。对标 Freqtrade 的日亏损保护。
+    daily_loss_limit: float = 0.0
+    # 分档动态止盈（对标 Freqtrade minimal_roi），默认空=关闭。
+    # 每档 {"pct": 浮盈百分比阈值, "close": 到达该档时累计应平掉的比例(0~1)}。
+    # 示例：[{"pct":1.0,"close":0.3},{"pct":2.0,"close":0.6},{"pct":3.0,"close":1.0}]
+    #   → +1% 减30%、+2% 再减30%（累计60%）、+3% 清剩余40%。
+    # sim/live 同一条代码路径，只由 _env_kind() 决定告警文案与记账标记。
+    take_profit_roi: list[dict] = field(default_factory=list)
+    # 总开关：False 时停用策略自动市价平仓（动态止盈/追踪止损）。
+    # 关闭后引擎不再主动下市价减仓/平仓单，已有止损/保护单仍挂在交易所。
+    # 手动平仓（网页/QQ 的 close_slot、close_all）不受此开关影响。
+    auto_close_enabled: bool = True
+    # 追踪止损（对标 Freqtrade trailing_stop_loss，默认关闭）：
+    #   浮盈达到 trail_activate_pct 后启动追踪，价格从最高点回撤 trail_stop_pct
+    #   时自动把止损上移到该回撤位。解决"盈利后止损不跟，回吐利润"的问题。
+    trailing_stop_enabled: bool = False
+    trailing_stop_pct: float = 0.01        # 启动后允许的回撤幅度（1%）
+    trail_activate_pct: float = 0.008
+    # R 倍数退出体系（默认关闭，保证 live 不因升级代码改变行为）：
+    # True 时止盈/保本/追踪全部按「该槽位初始止损的 R 倍数」执行，
+    # 槽位按策略类别选择 exit_profiles 中的档案；False 时走原来的
+    # 固定百分比止盈 + 固定百分比追踪（trailing_stop_enabled）。
+    r_exit_enabled: bool = False
+    # 退出档案覆盖：{ "trend": {"tp_r":[...], "be_at_r":1.0, "trail":{...}} }
+    # 与内置档案（engine.EXIT_PROFILES_BUILTIN）深合并，只覆盖给出的字段。
+    # 只有显式开启 r_exit_enabled 的环境会读取本项。
+    exit_profiles: dict = field(default_factory=dict)
+    # 模拟盘绕过风控（仅 sim 生效，实盘恒 False）：
+    # True 时模拟盘跳过熔断/日亏/持仓上限/杠杆/风险/保证金校验，自由跑策略测试。
+    sim_risk_bypass: bool = False      # 浮盈达到 0.8% 才启动追踪（避免噪声）
+
+    # ---- 费用感知退出（默认关闭，保证 live 行为不变）------------------------
+    # 背景：WEEX 账户实际 taker 费率可能是 8bps（commissionRate 接口口径），
+    # 而配置默认按 5bps 估算；「浮盈 +3U、扣完手续费实际 -67U」的根因之一
+    # 就是费率估低了 + 出场价用了滞后的 mark。
+    # 打开后：
+    #   1) 止盈触发改按「扣开+平双边手续费及滑点缓冲后的净盈利」判断，
+    #      净利低于 exit_min_net_profit_usdt 时暂缓，不推进档位；
+    #   2) 平仓归档优先拉交易所成交明细（realizedPnl/commission）+ 资金费，
+    #      拿不到才回退估算并在账本标 is_estimate；
+    #   3) 页面浮盈展示用净额。
+    # 只应在确认过的模拟盘环境打开；实盘保持 False。
+    fee_aware_exit_enabled: bool = False
+    exit_min_net_profit_usdt: float = 0.0   # 单次止盈要求的最低净利（USDT）
+    exit_slippage_bps: float = 1.0          # 滑点缓冲（bps，按平仓名义计）
+    exit_fee_refresh_sec: float = 3600.0    # 实际费率缓存有效期（秒）
+
+
+
+@dataclass
+class RuntimeCfg:
+    poll_interval_sec: int = 3
+    bar_timeframe: str = "1m"             # 兼容旧配置；策略周期以 strategy.timeframe 为准
+    bar_limit: int = 200
+    heartbeat_file: str = "/run/trade-agent/heartbeat"
+    state_file: str = "/var/lib/trade-agent/state.json"
+    dry_run: bool = True                  # True：只算不下单，只推告警
+    log_level: str = "INFO"
+    strategy_enabled: bool = True
+    # 进程日志。留空 = 只打到 stdout 不落盘（原行为）。填了路径就落文件，
+    # 超 size 自动轮转 —— 常驻进程不轮转的日志早晚把磁盘写满，
+    # 而磁盘满之后 state.json 也写不进去，等于引擎失忆。
+    log_file: str = ""
+    log_max_mb: float = 8.0
+    log_backups: int = 5
+    # 交易流水。和进程日志分开放：进程日志是给排障看的（会被轮转覆盖），
+    # 交易流水是给复盘/对账看的（只追加永不删）。合成一个文件的后果是
+    # 三个月后想看「我一共赚了多少」，发现关键那几行被轮转掉了。
+    trade_log: str = "data/trades.log"       # 人读：一行一笔，grep 亏损
+    trade_jsonl: str = "data/trades.jsonl"   # 机读：一行一 JSON，jq 汇总
+
+
+@dataclass
+class ApiCfg:
+    host: str = "0.0.0.0"
+    port: int = 8787
+    token_env: str = "AGENT_API_TOKEN"
+
+    @property
+    def token(self) -> str:
+        return _env(self.token_env, "")
+
+
+@dataclass
+class StrategyCfg:
+    """策略配置：name 指向策略库条目，params 由策略自带的 schema 校验。
+
+    不再写死 fast/slow 字段 —— 策略库里有 18 个策略，每个参数集都不一样，
+    硬编码字段等于把策略库锁死在双均线上。
+    """
+    name: str = "ema_cross"
+    timeframe: str = ""     # 空则沿用 runtime.bar_timeframe
+    stop_pct: float = 0.012
+    params: dict[str, Any] = field(default_factory=dict)
+    # 槽位级分档动态止盈（对标 Freqtrade minimal_roi）。
+    # None=未设置 → 回落全局 risk.take_profit_roi；[]=该槽位显式关闭自动止盈；
+    # 非空=[{"pct":浮盈%, "close":累计平仓比例(0~1)}]，逐档触发减仓落袋。
+    # 模拟盘与实盘同一条代码路径（都用 reduce_position 减仓），不再只对实盘有效。
+    tp_roi: list[dict] | None = None
+    # R 倍数退出体系（只有 risk.r_exit_enabled=True 时生效）：
+    #   exit_profile: 退出档案名（trend/momentum/mean_reversion），空=按策略类别自动选
+    #   tp_r: 槽位级 R 分档 [{"r":1.0,"close":0.3}]；None=用档案；[]=关闭 R 止盈
+    #   be_at_r: 到多少 R 把止损移到保本价上方（None=用档案；0=关闭）
+    #   trail_atr_mult / trail_activate_r: 槽位级覆盖 ATR 追踪参数
+    exit_profile: str = ""
+    tp_r: list[dict] | None = None
+    be_at_r: float | None = None
+    trail_atr_mult: float | None = None
+    trail_activate_r: float | None = None
+
+
+@dataclass
+class SlotCfg:
+    """策略槽位：一个账户里并行运行的一条独立策略链路。
+
+    槽位之间互不共享状态（各自的策略实例、周期、止损、冷却、仓位归属），
+    只共享同一个账户权益和同一个风控预算池。
+    """
+    id: str = "slot1"
+    symbol: str = ""             # 空则用 exchange.symbol；同一账户内不允许两个槽位同标的
+    # 槽位级资产类别覆盖；空字符串=继承 exchange.asset_class。只显式填写才覆盖。
+    asset_class: str = ""        # crypto | stock | ""(继承)
+    enabled: bool = True
+    risk_pct: float = 0.0        # 0 表示用 portfolio.default_slot_risk
+    strategy: StrategyCfg = field(default_factory=StrategyCfg)
+
+
+@dataclass
+class PortfolioCfg:
+    """组合层风控：所有槽位加起来的敞口上限。"""
+    default_slot_risk: float = 0.01      # 单槽位默认单笔风险 / 总权益
+    max_total_risk: float = 0.04         # 全部槽位同时在险金额上限 / 总权益
+    max_gross_margin_pct: float = 0.60   # 全部仓位保证金合计上限 / 总权益
+    max_slots: int = 4                   # 同时运行的槽位数量硬上限
+
+
+@dataclass
+class UICfg:
+    """个人中心展示用：昵称、等级、汇率。纯展示，不参与任何交易判断。"""
+    operator: str = "Skychy"          # 昵称
+    level: str = "普通用户"            # 等级标签
+    avatar: str = ""                  # 头像 URL，空则用昵称首字
+    fx_usdt_cny: float = 7.13         # 1 USDT ≈ ? CNY（离线环境不联网取，手填）
+    show_raw_balance: bool = True     # 页面上是否展开原始字段（排查 0.00 用）
+
+
+@dataclass
+class AICfg:
+    """AI 复核配置（策略打分的旁路意见，不影响任何交易判断）。
+
+    默认关闭：没配 key 就发请求只会得到一堆 401 告警，不如显式开着才跑。
+    开关和字段都能在个人中心的弹窗里改，改完落 state.json 热生效。
+    """
+    enabled: bool = False
+    provider: str = "deepseek"        # deepseek | qwen | kimi | zhipu | openai | custom
+    base_url: str = ""                # 空 = 用 provider 预设
+    model: str = ""                   # 空 = 用 provider 预设
+    api_key: str = ""                 # 明文兜底，正常走 .env 的 api_key_env
+    api_key_env: str = "AI_API_KEY"
+    timeout_sec: int = 30
+    max_tokens: int = 1200
+    temperature: float = 0.2
+
+    @property
+    def key(self) -> str:
+        """密钥：环境变量优先，其次明文。和 ai.api_key() 保持一致。"""
+        return _env(self.api_key_env) or self.api_key
+
+
+@dataclass
+class QQCfg:
+    """QQ 官方机器人配置。密钥只走 .env，非敏感字段落 state.json。"""
+    enabled: bool = False
+    app_id: str = ""
+    app_secret: str = ""
+    app_secret_env: str = "QQ_APP_SECRET"
+    admin_openids: str = ""
+    push_targets: str = ""          # user:OPENID,group:OPENID
+    push_alerts: bool = True
+    push_gate_news: bool = True
+    news_interval_sec: int = 300
+    agent_url: str = "http://127.0.0.1:8787"
+    token_env: str = "AGENT_API_TOKEN"
+
+    @property
+    def secret(self) -> str:
+        return _env(self.app_secret_env) or self.app_secret
+
+    @property
+    def token(self) -> str:
+        return _env(self.token_env, "")
+
+
+@dataclass
+class Config:
+    exchange: ExchangeCfg
+    risk: RiskCfg
+    runtime: RuntimeCfg
+    api: ApiCfg
+    strategy: StrategyCfg
+    portfolio: PortfolioCfg
+    slots: list[SlotCfg]
+    ui: UICfg = field(default_factory=UICfg)
+    ai: AICfg = field(default_factory=AICfg)
+    qq: QQCfg = field(default_factory=QQCfg)
+
+
+def _build(cls: Any, data: dict[str, Any] | None) -> Any:
+    """按 dataclass 字段过滤未知键，避免配置漂移直接 crash。
+
+    注意：dict 值必须保留（strategy.params 本身就是 dict），只跳过真正的嵌套 dataclass 实例。
+    """
+    data = data or {}
+    kwargs: dict[str, Any] = {}
+    for f in fields(cls):
+        if f.name not in data:
+            continue
+        if is_dataclass(data[f.name]) and not isinstance(data[f.name], type):
+            continue
+        kwargs[f.name] = data[f.name]
+    return cls(**kwargs)
+
+
+def _parse_tp_r(raw: Any) -> list[dict] | None:
+    """解析 R 分档：[{"r":1.0,"close":0.3}]。None=未配置；[]=显式关闭。"""
+    if not isinstance(raw, list):
+        return None
+    out: list[dict] = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        try:
+            r = float(s.get("r") or 0)
+            close = float(s.get("close") or 0)
+        except (TypeError, ValueError):
+            continue
+        if r > 0 and 0 < close <= 1.0:
+            out.append({"r": r, "close": close})
+    out.sort(key=lambda x: x["r"])
+    return out
+
+
+def _opt_float(raw: Any) -> float | None:
+    if raw in (None, ""):
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_strategy(data: dict[str, Any] | None) -> StrategyCfg:
+    data = data or {}
+    params = data.get("params")
+    tp_raw = data.get("tp_roi")
+    tp_roi = None
+    if isinstance(tp_raw, list):
+        tp_roi = [
+            {"pct": float(s.get("pct") or 0), "close": float(s.get("close") or 0)}
+            for s in tp_raw
+            if isinstance(s, dict) and s.get("pct") is not None and s.get("close") is not None
+        ]
+    elif isinstance(tp_raw, dict):
+        tp_roi = tp_raw
+    return StrategyCfg(
+        name=str(data.get("name") or "ema_cross"),
+        timeframe=str(data.get("timeframe") or ""),
+        stop_pct=float(data.get("stop_pct") or 0.012),
+        params=dict(params) if isinstance(params, dict) else {},
+        tp_roi=tp_roi,
+        exit_profile=str(data.get("exit_profile") or ""),
+        tp_r=_parse_tp_r(data.get("tp_r")),
+        be_at_r=_opt_float(data.get("be_at_r")),
+        trail_atr_mult=_opt_float(data.get("trail_atr_mult")),
+        trail_activate_r=_opt_float(data.get("trail_activate_r")),
+    )
+
+
+_QUOTE_SUFFIXES = ("USDT", "USDC", "BUSD", "USD", "BTC", "ETH", "PERP")
+
+
+def sym_key(symbol: str) -> str:
+    """把 BTC/USDT:USDT、BTCUSDT、btc_usdt 归一到同一个比较键（都是 BTC）。
+
+    反复剥掉计价货币后缀，所以 ccxt 的 "BTC/USDT:USDT" 和 WEEX 原生的 "BTCUSDT"
+    会得到同一个键 —— 这是"同标的槽位互斥"能生效的前提。
+    """
+    s = "".join(ch for ch in str(symbol).upper() if ch.isalnum())
+    changed = True
+    while changed:
+        changed = False
+        for q in _QUOTE_SUFFIXES:
+            if s.endswith(q) and len(s) > len(q):
+                s = s[: -len(q)]
+                changed = True
+                break
+    return s or str(symbol).upper()
+
+
+def _build_slots(raw: dict[str, Any], base: StrategyCfg, exchange: ExchangeCfg) -> list[SlotCfg]:
+    """解析 slots 列表；空则把旧的单策略配置升级成一个槽位（向后兼容）。
+
+    资产类别（P0 crypto-first）：
+      - 缺省单槽位继承 exchange.asset_class；
+      - 槽位显式填 asset_class 时覆盖，空字符串=继承；
+      - 非空非法值抛错（不静默回退 crypto，只有"字段缺失"才回退）。
+      - 重复检测键改为 (asset_class, sym_key(symbol))，Slot.key 本身不变。
+    """
+    items = raw.get("slots")
+    if not isinstance(items, list) or not items:
+        ac = str(exchange.asset_class or DEFAULT_ASSET_CLASS).strip().lower()
+        return [
+            SlotCfg(
+                id="slot1",
+                symbol=exchange.symbol,
+                enabled=True,
+                risk_pct=0.0,
+                strategy=base,
+                asset_class=ac,
+            )
+        ]
+
+    slots: list[SlotCfg] = []
+    seen: dict[tuple[str, str], str] = {}
+    for i, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id") or f"slot{i}").strip()
+        symbol = str(item.get("symbol") or exchange.symbol).strip()
+        # 解析优先级：slot.asset_class > exchange.asset_class > "crypto"
+        ac = str(item.get("asset_class") or exchange.asset_class or DEFAULT_ASSET_CLASS)
+        ac = ac.strip().lower()
+        if ac not in VALID_ASSET_CLASSES:
+            raise ValueError(
+                f"槽位 {sid} 的 asset_class 非法值：{ac!r}"
+                f"（只接受 {'/'.join(VALID_ASSET_CLASSES)}）"
+            )
+        key = sym_key(symbol)
+        # 复合键：同标的不同资产类别不冲突；Slot.key 本身保持不变。
+        ckey = (ac, key)
+        if ckey in seen:
+            # 同标的两个槽位在单向持仓模式下会互相打架，直接关掉后出现的那个
+            item = {**item, "enabled": False}
+        seen.setdefault(ckey, sid)
+        slots.append(
+            SlotCfg(
+                id=sid,
+                symbol=symbol,
+                enabled=bool(item.get("enabled", True)),
+                risk_pct=float(item.get("risk_pct") or 0.0),
+                strategy=_build_strategy(item.get("strategy") or base.__dict__),
+                asset_class=ac,
+            )
+        )
+    return slots or [SlotCfg(id="slot1", symbol=exchange.symbol, strategy=base)]
+
+
+def load(path: str | Path) -> Config:
+    import yaml  # 延迟导入：单测与 Web 预览不需要 PyYAML 也能跑
+
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    exchange = _build(ExchangeCfg, raw.get("exchange"))
+    # Gate 与 WEEX 的凭据从配置加载层就分开。用户把 exchange.id 改成 gate
+    # 时，常会沿用示例里的 EX_API_*；若不在这一刻纠正，当前 Gate broker
+    # 会直接拿 WEEX 的 Key 去签 Gate 请求，页面修得再对也救不回来。
+    if str(exchange.id or "").strip().lower() == "gate":
+        exchange.api_key_env = "GATE_API_KEY"
+        exchange.api_secret_env = "GATE_API_SECRET"
+        exchange.passphrase_env = "GATE_PASSPHRASE"
+        exchange.base_url = ""
+    strategy = _build_strategy(raw.get("strategy"))
+    return Config(
+        exchange=exchange,
+        risk=_build(RiskCfg, raw.get("risk")),
+        runtime=_build(RuntimeCfg, raw.get("runtime")),
+        api=_build(ApiCfg, raw.get("api")),
+        strategy=strategy,
+        portfolio=_build(PortfolioCfg, raw.get("portfolio")),
+        slots=_build_slots(raw, strategy, exchange),
+        ui=_build(UICfg, raw.get("ui")),
+        ai=_build(AICfg, raw.get("ai")),
+        qq=_build(QQCfg, raw.get("qq")),
+    )

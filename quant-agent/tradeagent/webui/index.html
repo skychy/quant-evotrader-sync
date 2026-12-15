@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TradeQuant · 交易控制台</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">TQ</span>
+    <div>
+      <h1>TradeQuant 控制台</h1>
+      <p id="subtitle">连接中…</p>
+    </div>
+  </div>
+  <div class="pills">
+    <!-- 环境切换器：物理隔离双引擎，一眼看出当前在哪个环境 -->
+    <div class="env-switch" id="env-switch">
+      <a class="env-tag" data-env="live" id="env-live-link" title="实盘引擎 (端口8787)">实盘</a>
+      <a class="env-tag" data-env="sim" id="env-sim-link" title="模拟盘引擎 (端口8788)">模拟盘</a>
+    </div>
+    <span class="pill" id="pill-mode">—</span>
+    <span class="pill" id="pill-link">—</span>
+    <span class="pill" id="pill-breaker">—</span>
+    <span class="pill" id="pill-slots">—</span>
+    
+    <a class="ghost" href="/positions" title="持仓管理">持仓</a>
+    <a class="ghost" href="/trades" title="交易记录">记录</a>
+    <a class="ghost" href="/pnl" title="我的盈亏">盈亏</a>
+    <a class="ghost" href="/risk" title="风险控制">风控</a><a class="ghost" id="btn-profile" href="/profile" title="个人中心">👤</a>
+  </div>
+  <!-- 数据来源横幅：放在 topbar 内部，滚到哪都看得见 -->
+  <div class="src-banner" id="src-banner" hidden></div>
+</header>
+
+<main>
+  <section class="kpis">
+    <div class="card kpi">
+      <span class="kpi-label">总资产估值</span>
+      <strong class="kpi-value" id="kpi-equity">--.--</strong>
+      <span class="kpi-unit">USDT</span>
+    </div>
+    <div class="card kpi">
+      <span class="kpi-label">今日盈亏</span>
+      <strong class="kpi-value" id="kpi-pnl">--.--</strong>
+      <span class="kpi-unit" id="kpi-pnl-pct">—</span>
+    </div>
+    <div class="card kpi">
+      <span class="kpi-label">组合在险</span>
+      <strong class="kpi-value" id="kpi-risk">--.--</strong>
+      <span class="kpi-unit" id="kpi-risk-cap">上限 —</span>
+    </div>
+    <div class="card kpi">
+      <span class="kpi-label">运行槽位</span>
+      <strong class="kpi-value" id="kpi-slots">--</strong>
+      <span class="kpi-unit" id="kpi-uptime-wrap">运行 —</span>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="col-main">
+      <div class="card">
+        <div class="card-head">
+          <h2>策略槽位</h2>
+          <span class="hint" id="slot-hint">同一账户并行运行，各自独立止损与冷却</span>
+        </div>
+        <div class="slot-grid" id="slot-grid"></div>
+        <div class="riskbar">
+          <div class="riskbar-label">
+            <span>组合风险预算</span>
+            <b id="riskbar-text">—</b>
+          </div>
+          <div class="riskbar-track"><i id="riskbar-fill"></i></div>
+          <p class="hint">所有槽位的持仓风险合计。用满后新信号会被风控拒绝，而不是硬开仓。</p>
+        </div>
+      </div>
+
+      <div class="card" id="kline-card">
+        <div class="card-head">
+          <h2>行情 K 线 · 槽位策略可视化</h2>
+          <span class="hint" id="kline-hint">叠加策略指标与实际交易标记</span>
+        </div>
+        <div class="chart-controls">
+          <div class="slot-tabs" id="kline-tabs"></div>
+          <label class="chart-timeframe">周期
+            <select id="kline-tf">
+              <option value="1m">1 分钟</option>
+              <option value="5m">5 分钟</option>
+              <option value="15m">15 分钟</option>
+              <option value="1h" selected>1 小时</option>
+              <option value="4h">4 小时</option>
+            </select>
+          </label>
+        </div>
+        <div class="chart-container" id="kline-chart"><div class="kline-empty">选择槽位后加载 K 线</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>权益曲线</h2>
+          <span class="hint" id="equity-hint">每分钟采样</span>
+        </div>
+        <canvas id="equity-chart" height="180"></canvas>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>交易流水 · 每笔赚了多少亏了多少</h2>
+          <span class="hint" id="tl-hint">加载中…</span>
+        </div>
+        <!-- 汇总口径说明必须在页面上，否则"亏了 166"会被误读成权益掉了 166 -->
+        <div class="tl-kpis" id="tl-kpis"></div>
+        <div class="tl-split" id="tl-split"></div>
+        <div class="table-wrap">
+          <table id="tl-table">
+            <thead>
+              <tr>
+                <th>平仓时间</th><th>槽位</th><th>标的</th><th>方向</th>
+                <th>开仓价</th><th>平仓价</th><th>数量</th>
+                <th>净盈亏</th><th>毛利/手续费</th><th>R</th>
+                <th>持仓</th><th>原因</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="hint">
+          净盈亏 = 毛利 − 手续费（taker 双边，按配置费率估算）。
+          平仓价取自最后一次标记价，不是真实成交价，止损被打穿时有 1 个 tick 量级误差。
+          完整流水同时落在
+          <code id="tl-path">data/trades.log</code>，只追加不删除，可直接
+          <code>grep 亏损</code> 或 <code>jq</code> 汇总。
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>策略库</h2>
+          <span class="hint" id="lib-count">加载中…</span>
+        </div>
+        <!-- 分数来源说明：让用户知道卡片上那个分数是哪一次打分、用什么数据算的 -->
+        <p class="hint lib-score-hint" id="lib-score-hint" hidden></p>
+        <div class="lib-filter" id="lib-filter"></div>
+        <div class="lib-grid" id="strategy-lib"></div>
+        <p class="hint">点卡片把该策略换到左侧选中的槽位（<b id="lib-target">—</b>）。切换只影响这一个槽位，旧策略的持仓不动，止损继续挂在交易所。</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>跨槽位回测对比</h2>
+          <span class="hint" id="bt-hint">同一份策略代码逐 bar 回放，看这几条腿是不是在赌同一件事</span>
+        </div>
+        <div class="bt-controls">
+          <label>数据源
+            <select id="bt-source">
+              <option value="synthetic">合成行情（离线）</option>
+              <option value="broker">交易所历史 K 线</option>
+              <option value="file">本地文件</option>
+            </select>
+          </label>
+          <label>行情形态
+            <select id="bt-regime">
+              <option value="cycle">趋势震荡交替</option>
+              <option value="trend">单边上涨</option>
+              <option value="down">单边下跌</option>
+              <option value="chop">纯震荡</option>
+              <option value="spike">震荡 + 插针</option>
+            </select>
+          </label>
+          <label id="bt-file-wrap" style="display:none">历史数据文件
+            <!-- 数据源选"本地文件"时才显示。之前完全没有这个控件：
+                 选了 file 之后后端只能按 "btcusdt_15m.csv" 猜文件名，
+                 而 tools/fetch_history.py 实际产出的是 "BTCUSDT_5m.csv"，
+                 两边大小写不一致 → 报"文件不存在"，用户无从下手。 -->
+            <select id="bt-file"><option value="">（自动匹配）</option></select>
+          </label>
+          <label>K 线根数
+            <input type="number" id="bt-bars" value="1200" min="200" max="5000" step="100" />
+          </label>
+          <label>初始权益
+            <input type="number" id="bt-equity" value="100" min="10" step="10" />
+          </label>
+          <label>相关阈值
+            <input type="number" id="bt-threshold" value="0.6" min="0.1" max="0.99" step="0.05" />
+          </label>
+          <label>加一个对照
+            <select id="bt-compare"><option value="">（不加）</option></select>
+          </label>
+          <button class="primary" id="bt-run">跑回测</button>
+        </div>
+        <div class="bt-slots" id="bt-slots"></div>
+        <div id="bt-body"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>策略打分 · 今天该跑什么</h2>
+          <span class="hint" id="sc-hint">用历史行情给 18 个策略排序</span>
+        </div>
+        <div class="bt-controls">
+          <label>数据源
+            <!-- 交易所单次只给 1000 根（1h 只有 41 天、15m 只有 10 天），
+                 短周期回测样本根本不够。用 tools/fetch_history.py 下长历史
+                 再选"本地文件"，打分才有统计意义。 -->
+            <select id="sc-source">
+              <option value="broker">交易所历史 K 线</option>
+              <option value="file">本地文件（长历史）</option>
+              <option value="synthetic">合成行情</option>
+            </select>
+          </label>
+          <label>历史文件
+            <select id="sc-file"><option value="">（自动匹配）</option></select>
+          </label>
+          <label>样本根数
+            <input type="number" id="sc-bars" value="1000" min="200" max="5000" step="100" />
+          </label>
+          <label title="槽位对齐：按每个槽位的标的+周期给全部策略打分，分数能直接贴到策略库卡片上。策略对齐：每个策略用自己最擅长的周期，横向比谁最强，但分数可能对不上卡片。">
+            对齐方式
+            <select id="sc-align">
+              <option value="slot">按我的槽位</option>
+              <option value="strategy">按策略建议周期</option>
+            </select>
+          </label>
+          <label>回看窗口
+            <input type="number" id="sc-windows" value="3" min="1" max="6" step="1" />
+          </label>
+          <label>最多启用
+            <input type="number" id="sc-max" value="3" min="1" max="8" step="1" />
+          </label>
+          <button class="primary" id="sc-run">打分</button>
+          <button class="primary" id="sc-apply" style="margin-left:8px;background:#0f9d58;border-color:#0f9d58;" title="按当前打分推荐自动配置槽位">⚡ 一键运行推荐</button>
+        </div>
+        <div id="sc-body"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>当前持仓</h2>
+          <span class="hint" id="pos-count">0 个仓位</span>
+        </div>
+        <div class="table-wrap">
+          <table id="pos-table">
+            <thead>
+              <tr>
+                <th>槽位</th><th>标的</th><th>方向</th><th>数量</th><th>开仓价</th>
+                <th>标记价</th><th>止损</th><th>强平价</th><th>未实现盈亏</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>告警与事件</h2>
+          <span class="hint">最近 200 条</span>
+        </div>
+        <ul class="feed" id="alert-feed"></ul>
+      </div>
+    </div>
+
+    <aside class="col-side">
+      <div class="card">
+        <div class="card-head">
+          <h2>槽位参数</h2>
+          <label class="switch" title="启用/停用该槽位（停用后持仓止损仍生效）">
+            <input type="checkbox" id="slot-toggle" />
+            <span></span>
+          </label>
+        </div>
+        <div class="st-head">
+          <strong id="st-slot">—</strong>
+          <span class="tag" id="st-cat">—</span>
+        </div>
+        <p class="hint" id="st-symbol">—</p>
+        <div class="st-head">
+          <strong id="st-title">—</strong>
+        </div>
+        <p class="hint" id="st-desc"></p>
+        <form id="strategy-form" class="form">
+          <label>K 线周期
+            <select id="f-tf">
+              <option value="1m">1 分钟</option>
+              <option value="5m">5 分钟</option>
+              <option value="15m">15 分钟</option>
+              <option value="1h">1 小时</option>
+              <option value="4h">4 小时</option>
+            </select>
+          </label>
+          <div id="param-fields"></div>
+          <label>止损距离 (%)
+            <input type="number" id="f-stop" min="0.3" max="5" step="0.05" />
+          </label>
+          <label>单笔风险 (% 权益)
+            <input type="number" id="f-risk" min="0.1" max="10" step="0.1" />
+          </label>
+          <label>止盈模式
+            <select id="f-tp-mode">
+              <option value="global">跟随全局止盈</option>
+              <option value="bag">落袋为安型（紧档，适合震荡策略）</option>
+              <option value="trend">吃趋势型（宽档，适合趋势策略）</option>
+              <option value="custom">自定义分档止盈</option>
+              <option value="off">关闭本槽位止盈</option>
+            </select>
+          </label>
+          <div id="tp-fields" class="tp-grid">
+            <div class="tp-row"><span class="tp-lbl">档1 收益率≥</span><input type="number" id="f-tp1-pct" min="0.1" max="100" step="0.1" /><span class="tp-lbl">平仓%</span><input type="number" id="f-tp1-close" min="1" max="100" step="1" /></div>
+            <div class="tp-row"><span class="tp-lbl">档2 收益率≥</span><input type="number" id="f-tp2-pct" min="0.1" max="100" step="0.1" /><span class="tp-lbl">平仓%</span><input type="number" id="f-tp2-close" min="1" max="100" step="1" /></div>
+            <div class="tp-row"><span class="tp-lbl">档3 收益率≥</span><input type="number" id="f-tp3-pct" min="0.1" max="100" step="0.1" /><span class="tp-lbl">平仓%</span><input type="number" id="f-tp3-close" min="1" max="100" step="1" /></div>
+          </div>
+          <p class="hint" id="tp-hint">持仓收益率达到设定值就自动平仓对应比例；模拟盘与实盘同样生效。</p>
+          <div class="tp-tiers-note" id="tp-tiers-note"></div>
+          <p class="hint tp-recommend" id="tp-recommend" hidden></p>
+          <button type="submit" class="primary">保存并生效</button>
+          <p class="hint" id="strategy-msg"></p>
+        </form>
+        <p class="risk-note" id="st-risk"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>风控上限</h2></div>
+        <dl class="limits" id="limits"></dl>
+        <p class="hint">这些是代码层硬上限，界面无法放宽。</p>
+      </div>
+
+      <div class="card danger-zone">
+        <div class="card-head"><h2>远程操作</h2></div>
+        <button class="warn" id="btn-stop-slot">停用当前槽位</button>
+        <button class="ok" id="btn-start-slot">启用当前槽位</button>
+        <button class="danger" id="btn-close-slot">平掉当前槽位</button>
+        <hr />
+        <button class="warn" data-cmd="disable_strategy">全部槽位停用</button>
+        <button class="ok" data-cmd="enable_strategy">全部槽位启用</button>
+        <button class="danger" data-cmd="close_all">全平所有仓位</button>
+        <button class="ghost" data-cmd="reset_breaker">复位熔断</button>
+        <p class="hint">所有操作需二次确认码，且参数一律经服务端风控层裁决。</p>
+      </div>
+    </aside>
+  </section>
+</main>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-box">
+    <h3 id="modal-title">确认操作</h3>
+    <p id="modal-desc"></p>
+    <input id="modal-input" inputmode="numeric" maxlength="4" placeholder="4 位确认码" />
+    <div class="modal-actions">
+      <button class="ghost" id="modal-cancel">取消</button>
+      <button class="danger" id="modal-ok">确认执行</button>
+    </div>
+  </div>
+</div>
+
+<script src="/vendor/lightweight-charts.standalone.production.js"></script>
+<script src="/app.js?v=20261213145600"></script>
+
+<script>
+(function() {
+  // 物理隔离：live=8787, sim=8788
+  var CUR = (window.location.port === "8788") ? "sim" : "live";
+  var OTHER_PORT = (CUR === "live") ? "8788" : "8787";
+  var OTHER_ENV  = (CUR === "live") ? "sim"  : "live";
+  var liveLink = document.getElementById("env-live-link");
+  var simLink  = document.getElementById("env-sim-link");
+  function apply(el, isCur, otherPort) {
+    if (!el) return;
+    if (isCur) {
+      el.classList.add("env-tag-current");
+      el.setAttribute("title", "当前页面 · " + (CUR === "live" ? "实盘" : "模拟盘"));
+      // 当前页不可点击跳转，去掉 href 但保留视觉
+      el.removeAttribute("href");
+    } else {
+      // 指向另一个引擎：同主机 + 对应端口 + 当前路径
+      var host = window.location.hostname || "127.0.0.1";
+      var proto = window.location.protocol || "http:";
+      var path = window.location.pathname || "/";
+      el.setAttribute("href", proto + "//" + host + ":" + otherPort + path);
+      el.classList.add("env-tag-other");
+      el.setAttribute("title", "切换到 " + (CUR === "live" ? "模拟盘" : "实盘") + " (端口" + otherPort + ")");
+    }
+  }
+  apply(liveLink, CUR === "live", OTHER_PORT);
+  apply(simLink,  CUR === "sim",  OTHER_PORT);
+  // 给 body 打环境标识，便于 CSS 醒目显示
+  document.body.setAttribute("data-env", CUR);
+  // 顶部标题旁显示当前环境
+  var sub = document.getElementById("subtitle");
+  if (sub) {
+    var envLabel = (CUR === "live") ? "【实盘 · 真金白银】" : "【模拟盘 · 假钱测试】";
+    sub.setAttribute("data-env-label", envLabel);
+  }
+})();
+</script>
+
+</body>
+</html>

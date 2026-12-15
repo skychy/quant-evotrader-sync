@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>个人中心 · TradeQuant</title>
+<link rel="stylesheet" href="/style.css" />
+<link rel="stylesheet" href="/profile.css" />
+</head>
+<body class="pf-body">
+
+<header class="pf-top">
+    <span class="env-switch" style="margin-right:12px" id="env-switch">
+    <a class="env-tag" data-env="live" id="env-live-link" title="实盘引擎 (端口8787)">实盘</a>
+    <a class="env-tag" data-env="sim" id="env-sim-link" title="模拟盘引擎 (端口8788)">模拟盘</a>
+  </span>
+<a class="pf-back" href="/" aria-label="返回控制台">‹</a>
+  <span class="pf-title" id="pf-title">个人中心</span>
+  
+  <button class="pf-icon-btn" id="pf-refresh" title="刷新">↻</button>
+</header>
+
+<main class="pf">
+
+  <!-- 用户身份 -->
+  <section class="pf-user">
+    <div class="pf-avatar" id="pf-avatar"><span>S</span></div>
+    <div class="pf-user-main">
+      <h1 id="pf-name">—</h1>
+      <div class="pf-badges" id="pf-badges"></div>
+    </div>
+  </section>
+
+  <!-- 我的资产 -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>我的资产</h2>
+      <div class="pf-head-right">
+        <span class="pf-link" id="pf-updated">—</span>
+        <!-- 实盘 / 模拟盘切换：两套账户互相独立，页面上必须能一眼看出在哪个环境 -->
+        <div class="pf-env" id="pf-env" role="group" aria-label="账户环境">
+          <button type="button" class="pf-env-btn" data-env="sim">模拟盘</button>
+          <button type="button" class="pf-env-btn" data-env="live">实盘</button>
+          <span class="pf-env-thumb" id="pf-env-thumb"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="pf-asset">
+      <div class="pf-asset-label">
+        合约账户可用 (USDT) <span class="pf-caret" id="pf-caret">⌃</span>
+      </div>
+      <div class="pf-asset-value" id="pf-total">--.--</div>
+      <div class="pf-asset-cny" id="pf-cny">≈ ¥--</div>
+      <!-- 今日盈亏：按北京时间 00:00 切日，用账户流水算，已剔除划转 -->
+      <div class="pf-pnl" id="pf-pnl" hidden>
+        <span class="pf-pnl-label">今日盈亏</span>
+        <span class="pf-pnl-live" id="pf-pnl-live" title="每 3 秒刷新"><i></i>实时</span>
+        <span class="pf-pnl-val" id="pf-pnl-val">—</span>
+        <span class="pf-pnl-pct" id="pf-pnl-pct"></span>
+        <span class="pf-pnl-info" id="pf-pnl-info"></span>
+      </div>
+      <!-- 累计盈利：全部历史平仓净额。今日盈亏按北京时间 00:00 切日、
+           次日自动归零；累计跨日累加，永不清零。 -->
+      <div class="pf-pnl-cum" id="pf-pnl-cum" hidden>
+        <span class="pf-pnl-label">累计盈利</span>
+        <span class="pf-pnl-cum-val" id="pf-pnl-cum-val">—</span>
+        <span class="pf-pnl-cum-info" id="pf-pnl-cum-info"></span>
+      </div>
+      <div class="pf-asset-meta" id="pf-meta"></div>
+    </div>
+
+    <div class="pf-warn" id="pf-warn" hidden>
+      <b id="pf-warn-title"></b>
+      <span id="pf-warn-hint"></span>
+    </div>
+
+    <!-- WEEX 五个钱包的分布：钱在哪个口袋，决定能不能开仓 -->
+    <div class="pf-accounts" id="pf-accounts" hidden></div>
+
+    <div class="pf-parts" id="pf-parts"></div>
+  </section>
+
+  <!-- 交易所 -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>交易所</h2>
+      <button class="pf-chip primary" id="pf-ex-open" type="button"
+              aria-label="交易所登录与 API 配置">登录 / 配置</button>
+    </div>
+    <ul class="pf-venues" id="pf-venues"></ul>
+  </section>
+
+  <!-- AI 大模型：策略打分的复核旁路 -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>AI 大模型</h2>
+      <button class="pf-chip primary" id="pf-ai-open" type="button">配置</button>
+    </div>
+    <div class="pf-ai-summary" id="pf-ai-summary">
+      <div class="pf-empty">加载中…</div>
+    </div>
+  </section>
+
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>QQ 官方机器人</h2>
+      <button class="pf-chip primary" id="pf-qq-open" type="button">配置</button>
+    </div>
+    <div class="pf-ai-summary" id="pf-qq-summary"><div class="pf-empty">加载中…</div></div>
+  </section>
+
+  <!-- 利润锁定：赚够目标利润自动把本金划回现货/理财 -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>利润锁定</h2>
+      <button class="pf-chip primary" id="pf-pl-open" type="button">配置</button>
+    </div>
+    <div class="pf-ai-summary" id="pf-pl-summary"><div class="pf-empty">加载中…</div></div>
+  </section>
+
+  <!-- 盈利通知倍率：浮盈超过手续费多少倍时 QQ 通知是否卖出 -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>盈利通知倍率</h2>
+    </div>
+    <div class="pf-field">
+      <label for="pf-pn-multiple">倍率（浮盈 / 手续费）</label>
+      <input type="number" id="pf-pn-multiple" min="0.01" step="1" value="27" />
+      <div class="pf-field-hint">浮动盈亏超过「手续费 × 此倍数」时，QQ 通知你是否卖出；策略继续跑，不会停止。默认 27。</div>
+    </div>
+    <div class="pf-actions">
+      <button class="pf-btn primary" id="pf-pn-save" type="button">保存倍率</button>
+    </div>
+    <p class="pf-note" id="pf-pn-note" hidden></p>
+  </section>
+
+  <!-- 策略 / KOL -->
+  <section class="pf-block">
+    <div class="pf-block-head">
+      <h2>策略 / KOL</h2>
+      <span class="pf-link" id="pf-strat-count">—</span>
+    </div>
+    <!-- 引擎级告警：熔断会静默停掉所有开仓，必须比槽位列表更显眼 -->
+    <div class="pf-warn" id="pf-run-warn" hidden>
+      <b id="pf-run-warn-title"></b>
+      <span id="pf-run-warn-hint"></span>
+    </div>
+    <div class="pf-strats" id="pf-strats">
+      <div class="pf-empty">加载中…</div>
+    </div>
+  </section>
+
+  <!-- 原始字段：0.00 的真相在这里 -->
+  <section class="pf-block" id="pf-raw-block" hidden>
+    <details class="pf-raw">
+      <summary>原始字段（排查 0.00 用）</summary>
+      <pre id="pf-raw">{}</pre>
+    </details>
+  </section>
+
+  <p class="pf-foot" id="pf-foot"></p>
+</main>
+
+<!-- ===================== 交易所接入弹窗 =====================
+     照着 Gate API 登录那种表单做：标题 + 右上角 ×、字段标签在上、
+     浅灰描边输入框、底部紫色主按钮。
+     填完点保存 → 写 .env + 热重建 broker，不用重启进程。 -->
+<div class="pf-modal" id="pf-ex-modal" hidden>
+  <div class="pf-modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-ex-title">
+    <div class="pf-modal-head">
+      <h3 id="pf-ex-title">交易所 API 接入</h3>
+      <button class="pf-modal-x" type="button" data-close="pf-ex-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="pf-modal-body">
+      <div class="pf-field">
+        <label for="pf-ex-venue">交易所</label>
+        <select id="pf-ex-venue">
+          <option value="weex">WEEX</option>
+          <option value="gate">Gate</option>
+        </select>
+        <div class="pf-field-hint" id="pf-ex-venue-hint">WEEX 与 Gate 使用独立 API Key，互不覆盖</div>
+      </div>
+
+      <!-- 环境切换用两段式而不是开关：开关只有"开/关"两个状态，
+           配在"模拟盘"这个词上会被读成"模拟盘没打开"，与实际含义完全相反。 -->
+      <div class="pf-switch-row" id="pf-ex-env-row">
+        <div class="pf-switch-main">
+          <b id="pf-ex-env-name">模拟盘账户</b>
+          <span id="pf-ex-env-hint">同一个 Key 两套域名都能签，账户各自独立</span>
+        </div>
+        <div class="pf-seg" id="pf-ex-env" role="group" aria-label="账户环境">
+          <button type="button" class="pf-seg-btn" data-env="sim">模拟</button>
+          <button type="button" class="pf-seg-btn" data-env="live">实盘</button>
+        </div>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ex-key">API Key</label>
+        <input type="text" id="pf-ex-key" autocomplete="off" spellcheck="false"
+               placeholder="请输入 API Key" />
+        <div class="pf-key-state" id="pf-ex-key-state" hidden></div>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ex-secret">Secret Key</label>
+        <input type="password" id="pf-ex-secret" autocomplete="new-password" spellcheck="false"
+               placeholder="请输入 Secret Key" />
+        <div class="pf-key-state" id="pf-ex-secret-state" hidden></div>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ex-pass">Passphrase <span class="pf-opt" id="pf-ex-pass-opt">（必填）</span></label>
+        <input type="password" id="pf-ex-pass" autocomplete="new-password" spellcheck="false"
+               placeholder="请输入密码短语（Passphrase）" />
+        <div class="pf-field-hint" id="pf-ex-pass-hint">WEEX 必填，且只支持字母数字</div>
+        <div class="pf-key-state" id="pf-ex-pass-state" hidden></div>
+      </div>
+
+      <a class="pf-modal-link" id="pf-ex-help" href="#" target="_blank" rel="noreferrer">
+        不知道如何获取 API？查看教程 <span class="arrow">›</span>
+      </a>
+
+      <p class="pf-note" id="pf-ex-note" hidden></p>
+    </div>
+    <div class="pf-modal-foot">
+      <div class="pf-modal-actions">
+        <button class="pf-btn-ghost" type="button" id="pf-ex-test">测试连接</button>
+        <button class="pf-btn-ghost danger" type="button" id="pf-ex-clear">清除密钥</button>
+      </div>
+      <button class="pf-btn-primary" type="button" id="pf-ex-save">保存并应用</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== AI 大模型接入弹窗 ===================== -->
+<div class="pf-modal" id="pf-ai-modal" hidden>
+  <div class="pf-modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-ai-title">
+    <div class="pf-modal-head">
+      <h3 id="pf-ai-title">AI 大模型接入</h3>
+      <button class="pf-modal-x" type="button" data-close="pf-ai-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="pf-modal-body">
+      <div class="pf-switch-row">
+        <div class="pf-switch-main">
+          <b>给策略打分接入 AI 复核</b>
+          <span>模型只出意见，不改分数、不影响下单</span>
+        </div>
+        <button class="pf-switch" id="pf-ai-enabled" type="button" role="switch"
+                aria-checked="false" aria-label="AI 复核开关"></button>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ai-provider">服务商</label>
+        <select id="pf-ai-provider"></select>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ai-key">API Key</label>
+        <input type="password" id="pf-ai-key" autocomplete="new-password" spellcheck="false"
+               placeholder="请输入 API Key" />
+        <div class="pf-key-state" id="pf-ai-key-state" hidden></div>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ai-model">模型</label>
+        <input type="text" id="pf-ai-model" list="pf-ai-models" autocomplete="off"
+               spellcheck="false" placeholder="模型名，如 deepseek-chat" />
+        <datalist id="pf-ai-models"></datalist>
+        <div class="pf-field-hint" id="pf-ai-model-hint">留空则用该服务商的默认模型</div>
+      </div>
+
+      <div class="pf-field">
+        <label for="pf-ai-base">接口地址 <span class="pf-opt">（选填）</span></label>
+        <input type="text" id="pf-ai-base" autocomplete="off" spellcheck="false"
+               placeholder="https://api.deepseek.com/v1" />
+        <div class="pf-field-hint">任何 OpenAI 兼容端点都能用，留空则用服务商默认</div>
+      </div>
+
+      <div class="pf-field-row">
+        <div class="pf-field">
+          <label for="pf-ai-timeout">超时（秒）</label>
+          <input type="number" id="pf-ai-timeout" min="5" max="180" step="5" value="30" />
+        </div>
+        <div class="pf-field">
+          <label for="pf-ai-tokens">最大 tokens</label>
+          <input type="number" id="pf-ai-tokens" min="128" max="8000" step="128" value="1200" />
+        </div>
+      </div>
+
+      <a class="pf-modal-link" id="pf-ai-help" href="#" target="_blank" rel="noreferrer">
+        不知道如何获取 API？查看教程 <span class="arrow">›</span>
+      </a>
+
+      <p class="pf-note" id="pf-ai-note" hidden></p>
+    </div>
+    <div class="pf-modal-foot">
+      <div class="pf-modal-actions">
+        <button class="pf-btn-ghost" type="button" id="pf-ai-test">测试连接</button>
+        <button class="pf-btn-ghost danger" type="button" id="pf-ai-clear">清除密钥</button>
+      </div>
+      <button class="pf-btn-primary" type="button" id="pf-ai-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== QQ 官方机器人接入弹窗 ===================== -->
+<div class="pf-modal" id="pf-qq-modal" hidden>
+  <div class="pf-modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-qq-title">
+    <div class="pf-modal-head">
+      <h3 id="pf-qq-title">QQ 官方机器人接入</h3>
+      <button class="pf-modal-x" type="button" data-close="pf-qq-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="pf-modal-body">
+      <div class="pf-switch-row">
+        <div class="pf-switch-main">
+          <b>启用 QQ 机器人</b>
+          <span>对话查询、确认后执行策略指令与消息推送</span>
+        </div>
+        <button class="pf-switch" id="pf-qq-enabled" type="button" role="switch"
+                aria-checked="false" aria-label="QQ 机器人开关"></button>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-appid">App ID</label>
+        <input type="text" id="pf-qq-appid" autocomplete="off" spellcheck="false"
+               placeholder="QQ 开放平台机器人 App ID" />
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-secret">App Secret</label>
+        <input type="password" id="pf-qq-secret" autocomplete="new-password" spellcheck="false"
+               placeholder="请输入 App Secret" />
+        <div class="pf-key-state" id="pf-qq-secret-state" hidden></div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-admins">管理员 OpenID <span class="pf-opt">（选填）</span></label>
+        <input type="text" id="pf-qq-admins" autocomplete="off" spellcheck="false"
+               placeholder="多个用英文逗号分隔" />
+        <div class="pf-field-hint">先私聊机器人发送「我的ID」，把返回的 OpenID 填在这里；多个用英文逗号分隔。不是 QQ 号，也不是 AppID。留空时所有人仅可查询。</div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-targets">推送目标 <span class="pf-opt">（选填）</span></label>
+        <input type="text" id="pf-qq-targets" autocomplete="off" spellcheck="false"
+               placeholder="user:OPENID,group:OPENID" />
+        <div class="pf-field-hint">单聊先发「我的ID」，填 user:返回的OpenID；群里 @机器人发「群ID」，填 group:返回的OpenID。不要填 QQ 号或群号，需主动消息权限。</div>
+      </div>
+      <div class="pf-field-row">
+        <div class="pf-field">
+          <label for="pf-qq-alerts">WEEX 告警</label>
+          <select id="pf-qq-alerts"><option value="1">推送</option><option value="0">关闭</option></select>
+        </div>
+        <div class="pf-field">
+          <label for="pf-qq-news">Gate 新闻</label>
+          <select id="pf-qq-news"><option value="1">推送</option><option value="0">关闭</option></select>
+        </div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-interval">新闻检查间隔（秒）</label>
+        <input type="number" id="pf-qq-interval" min="60" max="3600" step="60" value="300" />
+      </div>
+      <a class="pf-modal-link" href="https://bot.qq.com/" target="_blank" rel="noreferrer">
+        不知道如何获取机器人凭证？查看开放平台 <span class="arrow">›</span>
+      </a>
+      <p class="pf-note" id="pf-qq-note" hidden></p>
+    </div>
+    <div class="pf-modal-foot">
+      <div class="pf-modal-actions">
+        <button class="pf-btn-ghost" type="button" id="pf-qq-test">测试连接</button>
+        <button class="pf-btn-ghost danger" type="button" id="pf-qq-clear">清除密钥</button>
+      </div>
+      <button class="pf-btn-primary" type="button" id="pf-qq-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== 利润锁定弹窗 =====================
+     赚够目标利润 → 自动把**全部本金**划到现货/理财（只划一次），合约留盈利继续跑。
+     之后不再自动划；手动取回通过 QQ 机器人发「取回本金 <金额>」。 -->
+<div class="pf-modal" id="pf-pl-modal" hidden>
+  <div class="pf-modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-pl-title">
+    <div class="pf-modal-head">
+      <h3 id="pf-pl-title">利润锁定</h3>
+      <button class="pf-modal-x" type="button" data-close="pf-pl-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="pf-modal-body">
+      <div class="pf-switch-row">
+        <div class="pf-switch-main">
+          <b>启用利润锁定</b>
+          <span>赚够目标利润时自动把全部本金划回现货/理财，合约只留盈利继续跑</span>
+        </div>
+        <button class="pf-switch" id="pf-pl-enabled" type="button" role="switch"
+                aria-checked="false" aria-label="利润锁定开关"></button>
+      </div>
+      <div class="pf-field">
+        <label for="pf-pl-principal">初始本金（USDT）</label>
+        <input type="number" id="pf-pl-principal" min="10" step="10" value="150" />
+        <div class="pf-field-hint">第一次启用时合约账户里应该有这么多钱。赚到目标利润后这笔本金会被划走。</div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-pl-target">目标利润（USDT）</label>
+        <input type="number" id="pf-pl-target" min="5" step="5" value="50" />
+        <div class="pf-field-hint">合约权益 ≥ 本金 + 目标利润时触发（例如 150 + 50 = 200 USDT）。</div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-pl-to-account">划到</label>
+        <select id="pf-pl-to-account">
+          <option value="SPOT">现货账户</option>
+          <option value="FUNDING">资金账户 / 理财</option>
+        </select>
+      </div>
+      <div class="pf-pl-status" id="pf-pl-status"><div class="pf-empty">加载中…</div></div>
+      <p class="pf-note" id="pf-pl-note" hidden></p>
+    </div>
+    <div class="pf-modal-foot">
+      <div class="pf-modal-actions">
+        <button class="pf-btn-ghost" type="button" id="pf-pl-withdraw">手动取回</button>
+      </div>
+      <button class="pf-btn-primary" type="button" id="pf-pl-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 内嵌 token 输入弹窗：替代 window.prompt（内嵌预览面板不支持 prompt） -->
+<div class="pf-modal" id="pf-token-modal" hidden>
+  <div class="pf-modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-token-title">
+    <div class="pf-modal-head">
+      <h3 id="pf-token-title">需要访问令牌</h3>
+      <button class="pf-modal-x" type="button" data-close="pf-token-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="pf-modal-body">
+      <p class="pf-note" id="pf-token-hint">
+        输入 /etc/trade-agent/agent.env 里的 AGENT_API_TOKEN（留空则不启用鉴权）。
+      </p>
+      <input class="pf-input" id="pf-token-input" type="password"
+             placeholder="AGENT_API_TOKEN" autocomplete="off">
+      <p class="pf-note" id="pf-token-note" hidden></p>
+    </div>
+    <div class="pf-modal-foot">
+      <div class="pf-modal-actions">
+        <button class="pf-btn-ghost" type="button" id="pf-token-skip">跳过</button>
+      </div>
+      <button class="pf-btn-primary" type="button" id="pf-token-ok">保存令牌</button>
+    </div>
+  </div>
+</div>
+
+<script src="/profile.js"></script>
+
+<script>
+(function() {
+  var CUR = (window.location.port === "8788") ? "sim" : "live";
+  var OTHER_PORT = (CUR === "live") ? "8788" : "8787";
+  var host = window.location.hostname || "127.0.0.1";
+  var proto = window.location.protocol || "http:";
+  function setup(el, isCur) {
+    if (!el) return;
+    if (isCur) {
+      el.classList.add("env-tag-current");
+      el.removeAttribute("href");
+      el.setAttribute("title", "当前页面 · " + (CUR === "live" ? "实盘" : "模拟盘"));
+    } else {
+      var path = window.location.pathname || "/";
+      el.setAttribute("href", proto + "//" + host + ":" + OTHER_PORT + path);
+      el.classList.add("env-tag-other");
+    }
+  }
+  setup(document.getElementById("env-live-link"), CUR === "live");
+  setup(document.getElementById("env-sim-link"), CUR === "sim");
+  if (document.body) document.body.setAttribute("data-env", CUR);
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,24 @@
+[Unit]
+Description=EvoTrader v2 (原版结构 + 基因进化控制台, 8777)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/opt/evotrader-v2
+# 复用控制台的凭证环境（WEEX Key / QQ 机器人等）
+Environment=EVOLVE_CONSOLE_CONFIG=/etc/trade-agent/config-sim.yaml
+# 控制台 agent.env（WEEX Key）+ 运行期 .env（QQ_APP_SECRET，个人中心保存）
+EnvironmentFile=-/etc/trade-agent/agent.env
+EnvironmentFile=-/opt/quant-agent/data/sim/.env
+Environment=PYTHONPATH=/opt/evotrader-v2:/opt/quant-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+ExecStart=/usr/bin/python3 -m uvicorn web.server:app --host 0.0.0.0 --port 8777 --log-level warning
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

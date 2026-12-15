@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#D8B36A" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#00E599" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131924"/>
+      <stop offset="50%" stop-color="#080C13"/>
+      <stop offset="100%" stop-color="#10151F"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5DCA0"/>
+      <stop offset="45%" stop-color="#B68E45"/>
+      <stop offset="100%" stop-color="#F2D28B"/>
+    </linearGradient>
+    <linearGradient id="c1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DCE5F2"/>
+      <stop offset="100%" stop-color="#7F90A8"/>
+    </linearGradient>
+    <linearGradient id="c2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8E3AE"/>
+      <stop offset="100%" stop-color="#C59A4B"/>
+    </linearGradient>
+    <linearGradient id="c3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3BFFBC"/>
+      <stop offset="100%" stop-color="#00B87A"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <circle cx="64" cy="64" r="62" fill="url(#halo)"/>
+
+  <!-- Major dial ticks -->
+  <g stroke="#F2D28B" stroke-opacity="0.72" stroke-width="1.6">
+    <line x1="64" y1="5" x2="64" y2="10"/>
+    <line x1="64" y1="118" x2="64" y2="123"/>
+    <line x1="5" y1="64" x2="10" y2="64"/>
+    <line x1="118" y1="64" x2="123" y2="64"/>
+  </g>
+  <!-- Orbital dual arcs -->
+  <path d="M 64 4 A 60 60 0 0 1 112 28" stroke="#D8B36A" stroke-width="2" stroke-linecap="round"/>
+  <path d="M 64 124 A 60 60 0 0 1 16 100" stroke="#00E599" stroke-opacity="0.78" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Chamfered Octagon Medallion -->
+  <polygon points="44.1,16 83.9,16 112,44.1 112,83.9 83.9,112 44.1,112 16,83.9 16,44.1"
+           fill="url(#bg)" stroke="url(#rim)" stroke-width="2.4"/>
+  <polygon points="47.2,23.5 80.8,23.5 104.5,47.2 104.5,80.8 80.8,104.5 47.2,104.5 23.5,80.8 23.5,47.2"
+           fill="none" stroke="#D8B36A" stroke-opacity="0.28" stroke-width="1"/>
+
+  <!-- Optically Centered Quant Candlestick + Alpha Curve Crest -->
+  <g transform="translate(64, 69.2)">
+    <line x1="-26.8" y1="19.4" x2="26.8" y2="19.4" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+
+    <!-- Candle 1 (Silver) -->
+    <line x1="-15.7" y1="-7.4" x2="-15.7" y2="16.6" stroke="#C7D3E4" stroke-width="1.6"/>
+    <rect x="-19.8" y="-0.9" width="8.1" height="12.0" fill="url(#c1)"/>
+
+    <!-- Candle 2 (Brushed Gold) -->
+    <line x1="0" y1="-20.3" x2="0" y2="10.2" stroke="#F2D28B" stroke-width="1.6"/>
+    <rect x="-4.05" y="-12.9" width="8.1" height="16.6" fill="url(#c2)"/>
+
+    <!-- Candle 3 (Emerald) -->
+    <line x1="15.7" y1="-28.6" x2="15.7" y2="1.8" stroke="#00E599" stroke-width="1.6"/>
+    <rect x="11.65" y="-22.2" width="8.1" height="17.6" fill="url(#c3)"/>
+
+    <!-- Alpha Evolution Curve + Diamond Apex -->
+    <polyline points="-24.9,15.7 -7.4,8.3 8.3,-5.5 24.9,-25.8"
+              fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round" filter="url(#glow)"/>
+    <polygon points="24.9,-30.4 29.5,-25.8 24.9,-21.2 20.3,-25.8" fill="#FFFFFF" filter="url(#glow)"/>
+  </g>
+</svg>

@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""OpenAI 兼容 LLM 客户端（纯标准库）。
+
+适配任何提供 /chat/completions 的本地推理服务：
+  Ollama        base_url=http://127.0.0.1:11434/v1   （ollama serve 后即兼容）
+  vLLM          base_url=http://127.0.0.1:8000/v1
+  LM Studio     base_url=http://127.0.0.1:1234/v1
+  llama.cpp     base_url=http://127.0.0.1:8080/v1
+
+api_key 可选（本地服务一般不需要）；不硬编码任何云厂商端点。
+只发送 POST /chat/completions，不依赖第三方 SDK。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("tradeagent.evolve.llm")
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLMClient:
+    def __init__(self, base_url: str, model: str, api_key: str = "",
+                 timeout_sec: float = 60.0, retries: int = 2):
+        if not base_url or not model:
+            raise LLMError("LLM 未配置：需要 base_url 与 model")
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.timeout_sec = float(timeout_sec)
+        self.retries = max(0, int(retries))
+
+    def _headers(self) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def chat(self, system: str, user: str, *, max_tokens: int = 1200,
+             temperature: float = 0.8) -> str:
+        """返回助手消息正文。网络错误与 5xx 重试，4xx 直接抛。"""
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        url = self.base_url + "/chat/completions"
+        last = ""
+        for attempt in range(self.retries + 1):
+            req = urllib.request.Request(url, data=body, headers=self._headers(),
+                                         method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    doc = json.loads(resp.read().decode("utf-8", "replace"))
+                try:
+                    content = doc["choices"][0]["message"].get("content") or ""
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise LLMError(f"响应结构异常：{str(doc)[:200]}") from exc
+                if not content.strip():
+                    raise LLMError("模型返回空内容")
+                return content
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                last = f"HTTP {exc.code}: {detail}"
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise LLMError(last) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last = f"网络错误：{exc}"
+                if attempt < self.retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise LLMError(last) from exc
+        raise LLMError(last or "调用失败")
+
+    def chat_json(self, system: str, user: str, *, max_tokens: int = 1200,
+                  temperature: float = 0.8) -> dict | list:
+        """要求模型输出 JSON；容忍 Markdown 代码块包裹与尾部截断。"""
+        text = self.chat(system, user, max_tokens=max_tokens,
+                         temperature=temperature)
+        return extract_json(text)
+
+    def test_connection(self) -> dict:
+        t0 = time.time()
+        try:
+            # Qwen3 等带 thinking 的模型会先消耗 reasoning token；
+            # 16 太小会导致 content 为空、被误判为连接失败。256 实测可稳定返回。
+            text = self.chat("你是一个连通性测试助手。",
+                             "只回复两个字：正常", max_tokens=256, temperature=0.0)
+            return {"ok": True, "latency_ms": int((time.time() - t0) * 1000),
+                    "reply": text.strip()[:60]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "latency_ms": int((time.time() - t0) * 1000),
+                    "error": str(exc)[:300]}
+
+
+class LLMRouter:
+    """多 provider 路由：按顺序尝试，第一个成功即返回。
+
+    primary 连接失败/超时/5xx/空响应/JSON 解析失败时自动切 fallback；
+    全部失败抛 LLMError，由 advisor 回退到纯随机变异，不阻塞进化闭环。
+    只记录 provider 名称与错误摘要，不接触、不记录任何密钥。
+    """
+
+    def __init__(self, providers: list[tuple[str, LLMClient]]):
+        if not providers:
+            raise LLMError("LLM 未配置：至少需要一个 provider")
+        self.providers = [(str(name or f"provider-{i + 1}"), client)
+                          for i, (name, client) in enumerate(providers)]
+        self.last_provider = ""
+        self.last_errors: dict[str, str] = {}
+        self.last_attempts: list[str] = []
+
+    def _call(self, method: str, *args, **kwargs):
+        self.last_attempts = []
+        failures: list[str] = []
+        for name, client in self.providers:
+            self.last_attempts.append(name)
+            try:
+                out = getattr(client, method)(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - 任何 provider 故障都应尝试兜底
+                self.last_errors[name] = str(exc)[:300]
+                failures.append(f"{name}: {str(exc)[:120]}")
+                log.warning("LLM provider %s 失败，尝试下一个：%s",
+                            name, str(exc)[:200])
+                continue
+            self.last_provider = name
+            return out
+        self.last_provider = ""
+        raise LLMError("所有 LLM provider 均失败：" + "；".join(failures))
+
+    def chat(self, *args, **kwargs) -> str:
+        return self._call("chat", *args, **kwargs)
+
+    def chat_json(self, *args, **kwargs) -> dict | list:
+        return self._call("chat_json", *args, **kwargs)
+
+    def test_connection(self) -> dict:
+        """逐个测试 provider；顶层 ok 表示至少一个可用。"""
+        t0 = time.time()
+        items: list[dict] = []
+        for name, client in self.providers:
+            t = time.time()
+            try:
+                res = dict(client.test_connection() or {})
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "error": str(exc)[:300]}
+            res["name"] = name
+            res.setdefault("ok", False)
+            res.setdefault("latency_ms", int((time.time() - t) * 1000))
+            items.append(res)
+        ok = any(bool(x.get("ok")) for x in items)
+        out = {"ok": ok, "latency_ms": int((time.time() - t0) * 1000),
+               "providers": items}
+        reply = next((x.get("reply") for x in items
+                      if x.get("ok") and x.get("reply")), "")
+        if reply:
+            out["reply"] = reply
+        if not ok:
+            out["error"] = "；".join(
+                f"{x['name']}: {x.get('error') or '未知错误'}" for x in items)
+        return out
+
+
+def extract_json(text: str) -> dict | list:
+    """从正文里截取第一个 { 或 [ 到对应结尾，带最小修补。"""
+    if not text:
+        raise LLMError("模型返回空内容")
+    text = text.replace("```json", "```")
+    starts = [(text.find("{"), "{", "}"), (text.find("["), "[", "]")]
+    starts = [(i, o, c) for i, o, c in starts if i != -1]
+    if not starts:
+        raise LLMError(f"输出中没有 JSON：{text[:200]}")
+    i, open_ch, close_ch = min(starts, key=lambda x: x[0])
+    e = text.rfind(close_ch)
+    frag = text[i:e + 1] if e > i else text[i:]
+    frag = frag.replace("```", "")
+    for candidate in (frag, _repair(frag, open_ch, close_ch)):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+    raise LLMError(f"JSON 解析失败：{text[:200]}")
+
+
+def _repair(frag: str, open_ch: str, close_ch: str) -> str:
+    f = frag.rstrip().rstrip(",")
+    if f.count('"') % 2 == 1:
+        f += '"'
+    opens = f.count(open_ch) - f.count(close_ch)
+    if opens > 0:
+        f += close_ch * opens
+    return f

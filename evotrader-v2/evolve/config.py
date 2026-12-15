@@ -1,0 +1,328 @@
+# -*- coding: utf-8 -*-
+"""进化模块配置。
+
+独立于控制台主 config.yaml 的 evolve 段：所有开关、LLM 端点、
+数据源、通知与运行目录集中在这里，落盘为 workdir/evolve_config.json，可热更新。
+
+LLM 密钥不写进 JSON：设置时写入 workdir/.env 的 EVOLVE_LLM_API_KEY，
+读取时环境变量优先、其次 .env 文件。接口只回显打码值。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+VALID_MODES = ("learning", "paper", "live")
+# R2：旧版本曾把 console.timeout_sec 落成 4，会覆盖 10s 新默认；加载时做下限夹紧。
+MIN_CONSOLE_TIMEOUT_SEC = 10
+
+log = logging.getLogger(__name__)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class LLMProviderCfg:
+    """OpenAI 兼容端点（fallback 通用）。
+
+    密钥只记环境变量名，值放在 workdir/.env，配置 JSON 不出现明文。
+    """
+    name: str = "fallback"
+    enabled: bool = True
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str = "EVOLVE_LLM_FALLBACK_API_KEY"
+    timeout_sec: int = 60
+
+
+@dataclass
+class LLMCfg:
+    """OpenAI 兼容端点。可指向 Ollama / vLLM / LM Studio / llama.cpp server 等。
+
+    primary 继续使用顶层字段（兼容旧配置）；fallback 为可选的在线兜底。
+    调用顺序：primary 成功即返回；连接失败/超时/5xx/空响应/JSON 解析失败
+    自动切 fallback；两者都失败时由 advisor 回退到纯随机变异。
+    """
+    enabled: bool = False
+    base_url: str = ""            # 例：http://127.0.0.1:11434/v1
+    model: str = ""               # 例：qwen2.5:14b
+    api_key_env: str = "EVOLVE_LLM_API_KEY"
+    timeout_sec: int = 60
+    # Qwen3 等思考模型会先消耗 reasoning token；1200 时实测会只输出思考、
+    # content 为空。默认放宽到 4096，页面可调。
+    max_tokens: int = 4096
+    temperature: float = 0.8
+    generate_per_round: int = 2   # 每代最多让 LLM 贡献几个候选基因
+    fallback: LLMProviderCfg | None = None
+
+    def primary_provider(self) -> LLMProviderCfg:
+        """把旧版顶层字段投影成统一的 provider 结构。"""
+        return LLMProviderCfg(
+            name="primary", enabled=True, base_url=self.base_url,
+            model=self.model, api_key_env=self.api_key_env,
+            timeout_sec=self.timeout_sec)
+
+
+@dataclass
+class EvolutionCfg:
+    population_size: int = 12
+    generations: int = 5
+    elite: int = 2
+    mutation_rate: float = 0.55
+    llm_rate: float = 0.2          # 每代新生个体中由 LLM 建议所占比例上限
+    seed: int = 20261212
+    train_frac: float = 0.7
+    # E7：三段切分 train/valid/test（valid 与 test 之和 <= 1-train_frac）
+    valid_frac: float = 0.15       # 验证段占比（按全量数据计）
+    test_frac: float = 0.15        # 测试段占比；只在最终报告打开一次
+    # E7：冠军 valid 晋级门槛（gate）。不参与 fitness 排序、不改 train fitness。
+    valid_min_trades: int = 0      # 0 = 跟随 min_trades
+    valid_return_tolerance: float = 0.05   # 允许 train_return - 5%（百分点）
+    # E6：多折 walk-forward（依赖扩历史）；0 = 关闭
+    walk_forward_folds: int = 0
+    # 淘汰评分
+    min_trades: int = 6
+    dd_penalty: float = 0.8
+    win_weight: float = 0.15
+
+
+@dataclass
+class DataCfg:
+    source: str = "binance"        # binance | weex | console | synthetic
+    symbols: list[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    interval: str = "15m"
+    # E7：扩历史。1200 根 15m ≈ 12.5 天，单段切分容易被某段行情喂出来。
+    # 7200 根 15m ≈ 75 天，落在 60-90 天目标区间，可支撑三段切分 + 多折。
+    # Binance 单次上限 1500 根，>1500 时由 fetch_binance_klines() 自动分页拉取。
+    bars: int = 7200
+    freshness_sec: int = 1800      # 缓存新鲜期
+    fee_bps: float = 5.0
+    slippage_bps: float = 1.0
+    initial_equity: float = 1000.0
+    cache_dir: str = ""            # 空 = workdir/klines
+    binance_base: str = "https://data-api.binance.vision"   # 公开行情根地址（现货镜像，支持分页回溯；可换回 fapi）
+    # WEEX 公开合约行情（无需 Key；DNS 污染时用种子 IP 直连）
+    weex_base: str = "https://api-contract.weex.com"
+    weex_seed_ips: list[str] = field(default_factory=lambda: [
+        "52.85.132.108", "52.85.132.125"])
+    # console = 控制台本地历史数据目录（backtest_data/*.csv|json，只读）
+    console_data_dir: str = ""
+
+
+@dataclass
+class NotifyCfg:
+    """QQ 通知：复用控制台 qqbot 的配置与发送客户端。"""
+    enabled: str = "auto"          # auto（跟随主配置 qq.enabled）| on | off
+    main_config: str = ""          # 控制台 config.yaml 路径；空 = 自动探测（cwd 与包上级）
+    on_generation: bool = True
+    on_champion: bool = True
+
+
+@dataclass
+class ServerCfg:
+    host: str = "127.0.0.1"
+    port: int = 8790
+    token_env: str = "EVOLVE_API_TOKEN"
+
+
+@dataclass
+class ConsoleCfg:
+    """控制台只读聚合：服务端调用，令牌只在环境变量，不下发浏览器。"""
+    base_url: str = ""              # 空 = 由主配置 api.host/port 推导，缺省 127.0.0.1:8788
+    token_env: str = "AGENT_API_TOKEN"
+    timeout_sec: int = 10          # 控制台慢接口留足时间，避免客户端提前断开
+    cache_sec: int = 3
+
+
+@dataclass
+class ExperienceCfg:
+    auto_record: bool = True        # 每代自动写决策卡 + 经验卡
+    max_cards: int = 500            # 单文件上限，超出裁掉最旧
+
+
+@dataclass
+class AssistCfg:
+    enabled: bool = True            # 仍需 LLM 已配置；无 LLM 时接口返回明确错误
+    max_question_chars: int = 800
+
+
+@dataclass
+class LiveCfg:
+    """下单相关配置（paper 纸面成交 / live 真实下单共用）。
+
+    paper：纸面成交，按收盘 K 线模拟挂单/成交/止盈止损，规则与回测一致，不下单。
+    live ：真实下单，走控制台 broker（api-contract 实盘 / api-sim 模拟盘由 sandbox 决定）。
+    """
+    # paper 纸面成交
+    paper_enabled: bool = True         # paper 模式是否做纸面成交推演
+    paper_initial_equity: float = 1000.0
+    # live 真实下单
+    order_enabled: bool = False        # 真实下单总开关（默认关闭，必须显式打开）
+    sandbox: bool = True               # True=api-sim 模拟盘撮合；False=api-contract 实盘
+    symbol: str = "BTC/USDT:USDT"
+    leverage: int = 5
+    notional_usdt: float = 20.0        # 单笔名义额
+    # 风控护栏
+    max_notional_pct: float = 0.20     # 单笔名义额占权益上限
+    max_positions: int = 3             # 最大同时持仓数
+    max_daily_loss_pct: float = 0.06   # 当日亏损占权益上限
+
+
+@dataclass
+class EvolveCfg:
+    mode: str = "learning"                 # learning | paper | live
+    live_enabled: bool = False             # 配置级 live 批准（还需 API 二次确认）
+    live: LiveCfg = field(default_factory=LiveCfg)
+    llm: LLMCfg = field(default_factory=LLMCfg)
+    evolution: EvolutionCfg = field(default_factory=EvolutionCfg)
+    data: DataCfg = field(default_factory=DataCfg)
+    notify: NotifyCfg = field(default_factory=NotifyCfg)
+    server: ServerCfg = field(default_factory=ServerCfg)
+    console: ConsoleCfg = field(default_factory=ConsoleCfg)
+    experience: ExperienceCfg = field(default_factory=ExperienceCfg)
+    assist: AssistCfg = field(default_factory=AssistCfg)
+
+
+def _fill(cls: Any, data: dict[str, Any] | None) -> Any:
+    data = data or {}
+    kwargs: dict[str, Any] = {}
+    for f in fields(cls):
+        if f.name not in data:
+            continue
+        value = data[f.name]
+        # 嵌套 dataclass 字段递归处理
+        ann = str(f.type)
+        if f.name == "llm" and isinstance(value, dict):
+            kwargs[f.name] = _fill(LLMCfg, value)
+        elif f.name == "live" and isinstance(value, dict):
+            kwargs[f.name] = _fill(LiveCfg, value)
+        elif f.name == "fallback":
+            kwargs[f.name] = _fill(LLMProviderCfg, value) if isinstance(value, dict) else None
+        elif f.name == "evolution" and isinstance(value, dict):
+            kwargs[f.name] = _fill(EvolutionCfg, value)
+        elif f.name == "data" and isinstance(value, dict):
+            kwargs[f.name] = _fill(DataCfg, value)
+        elif f.name == "notify" and isinstance(value, dict):
+            kwargs[f.name] = _fill(NotifyCfg, value)
+        elif f.name == "server" and isinstance(value, dict):
+            kwargs[f.name] = _fill(ServerCfg, value)
+        elif f.name == "console" and isinstance(value, dict):
+            kwargs[f.name] = _fill(ConsoleCfg, value)
+        elif f.name == "experience" and isinstance(value, dict):
+            kwargs[f.name] = _fill(ExperienceCfg, value)
+        elif f.name == "assist" and isinstance(value, dict):
+            kwargs[f.name] = _fill(AssistCfg, value)
+        else:
+            kwargs[f.name] = value
+    return cls(**kwargs)
+
+
+def config_path(workdir: Path) -> Path:
+    return Path(workdir) / "evolve_config.json"
+
+
+def load_config(workdir: Path) -> EvolveCfg:
+    path = config_path(workdir)
+    if not path.is_file():
+        return EvolveCfg()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"evolve_config.json 读取失败：{exc}") from exc
+    cfg = _fill(EvolveCfg, doc)
+    if cfg.mode not in VALID_MODES:
+        cfg.mode = "learning"
+    _migrate_console_timeout(workdir, cfg, doc)
+    return cfg
+
+
+def _migrate_console_timeout(workdir: Path, cfg: EvolveCfg, doc: dict) -> None:
+    """旧配置 console.timeout_sec < 10 时夹紧到 10，并持久化迁移。
+
+    幂等：值已 >= 10 时既不写盘也不打日志。写回只改这一个键，保留 JSON 中
+    其余字段（含未知字段）；写回失败只记一条警告，不影响本次启动——内存里
+    的夹紧值仍然生效。
+    """
+    if not isinstance(doc, dict) or not isinstance(cfg.console, ConsoleCfg):
+        return
+    try:
+        old = float(cfg.console.timeout_sec)
+    except (TypeError, ValueError):
+        old = None
+    if old is not None and old >= MIN_CONSOLE_TIMEOUT_SEC:
+        return
+
+    cfg.console.timeout_sec = MIN_CONSOLE_TIMEOUT_SEC
+    console = doc.get("console")
+    if not isinstance(console, dict):
+        console = {}
+        doc["console"] = console
+    console["timeout_sec"] = MIN_CONSOLE_TIMEOUT_SEC
+    try:
+        _persist_json(workdir, doc)
+        note = "已写回"
+    except OSError as exc:
+        note = f"写回失败（{exc}），本次运行仍使用 {MIN_CONSOLE_TIMEOUT_SEC}s"
+    log.warning("evolve_config: console.timeout_sec %s -> %s（%s）",
+                cfg.console.timeout_sec if old is None else old,
+                MIN_CONSOLE_TIMEOUT_SEC, note)
+
+
+def _persist_json(workdir: Path, doc: dict) -> None:
+    path = config_path(workdir)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def save_config(workdir: Path, cfg: EvolveCfg) -> None:
+    path = config_path(workdir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    doc = asdict(cfg)
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+# ---------- .env 小工具（与 trade-agent 的 load_dotenv 同语义：不覆盖已有环境变量）----------
+
+def load_env_file(path: Path) -> list[str]:
+    loaded: list[str] = []
+    if not path.is_file():
+        return loaded
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and v and not os.environ.get(k):
+            os.environ[k] = v
+            loaded.append(k)
+    return loaded
+
+
+def write_env_secret(path: Path, key: str, value: str) -> None:
+    """更新 .env 中的单个键（保留其他行）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    replaced = False
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if raw.strip().startswith(f"{key}="):
+                lines.append(f"{key}={value}")
+                replaced = True
+            else:
+                lines.append(raw)
+    if not replaced:
+        lines.append(f"{key}={value}")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    os.environ[key] = value

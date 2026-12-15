@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>自主进化交易 AI · 实战</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css?v=19" />
+  <script src="/static/vendor/lightweight-charts.js"></script>
+</head>
+<body>
+  <div class="bg-layers" aria-hidden="true">
+    <div class="bg-aurora"></div>
+    <canvas id="glyphCanvas" class="bg-canvas"></canvas>
+    <canvas id="neuralCanvas" class="bg-canvas"></canvas>
+    <div class="bg-grid"></div>
+    <div class="bg-scan"></div>
+    <div class="bg-vignette"></div>
+  </div>
+
+  <div class="app">
+    <!-- ============ 顶栏 ============ -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-svg" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="bm-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#131924"/><stop offset="50%" stop-color="#080C13"/><stop offset="100%" stop-color="#10151F"/>
+              </linearGradient>
+              <linearGradient id="bm-rim" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#F5DCA0"/><stop offset="45%" stop-color="#B68E45"/><stop offset="100%" stop-color="#F2D28B"/>
+              </linearGradient>
+              <linearGradient id="bm-c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#DCE5F2"/><stop offset="100%" stop-color="#7F90A8"/></linearGradient>
+              <linearGradient id="bm-c2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F8E3AE"/><stop offset="100%" stop-color="#C59A4B"/></linearGradient>
+              <linearGradient id="bm-c3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3BFFBC"/><stop offset="100%" stop-color="#00B87A"/></linearGradient>
+            </defs>
+            <g class="brand-orbit">
+              <path d="M 64 4 A 60 60 0 0 1 112 28" stroke="#D8B36A" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M 64 124 A 60 60 0 0 1 16 100" stroke="#00E599" stroke-opacity="0.82" stroke-width="2.4" stroke-linecap="round"/>
+            </g>
+            <polygon points="44.1,16 83.9,16 112,44.1 112,83.9 83.9,112 44.1,112 16,83.9 16,44.1" fill="url(#bm-bg)" stroke="url(#bm-rim)" stroke-width="3"/>
+            <polygon points="47.2,23.5 80.8,23.5 104.5,47.2 104.5,80.8 80.8,104.5 47.2,104.5 23.5,80.8 23.5,47.2" fill="none" stroke="#D8B36A" stroke-opacity="0.3" stroke-width="1.2"/>
+            <g transform="translate(64, 69.2)">
+              <line x1="-26.8" y1="19.4" x2="26.8" y2="19.4" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.2"/>
+              <line x1="-15.7" y1="-7.4" x2="-15.7" y2="16.6" stroke="#C7D3E4" stroke-width="2"/>
+              <rect x="-20" y="-0.9" width="8.6" height="12.2" fill="url(#bm-c1)"/>
+              <line x1="0" y1="-20.3" x2="0" y2="10.2" stroke="#F2D28B" stroke-width="2"/>
+              <rect x="-4.3" y="-12.9" width="8.6" height="16.8" fill="url(#bm-c2)"/>
+              <line x1="15.7" y1="-28.6" x2="15.7" y2="1.8" stroke="#00E599" stroke-width="2"/>
+              <rect x="11.4" y="-22.2" width="8.6" height="17.8" fill="url(#bm-c3)"/>
+              <polyline points="-24.9,15.7 -7.4,8.3 8.3,-5.5 24.9,-25.8" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linejoin="round"/>
+              <polygon points="24.9,-30.8 29.9,-25.8 24.9,-20.8 19.9,-25.8" fill="#FFFFFF"/>
+            </g>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>自主进化交易&nbsp;AI</h1>
+          <p>价格行为 · 经验进化 · 实时推演</p>
+        </div>
+      </div>
+
+      <div class="ticker">
+        <div class="sym-pick">
+          <div class="sym-row">
+            <span class="sym-name" id="symName">XAUUSDT</span>
+            <span class="tf-chip" id="tfChip">15m</span>
+          </div>
+          <span class="sym-sub"><span id="marketSource">BINANCE · SPOT</span><span id="hiTf"></span></span>
+        </div>
+        <div class="price" id="price">—</div>
+      </div>
+
+      <div class="top-right">
+        <a class="evo-link" href="/evolve" title="基因进化控制台" style="display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border:1px solid rgba(120,190,235,0.22);border-radius:999px;color:#5eead4;text-decoration:none;font-size:13px;font-weight:600;background:rgba(94,234,212,0.06)">进化控制台</a>
+        <button class="ai-pill" id="aiPill" title="点击暂停 / 继续 AI">
+          <i class="ai-dot"></i>
+          <span class="ai-main" id="aiMain">连接中</span>
+          <span class="ai-sub" id="aiSub">—</span>
+        </button>
+        <div class="countdown" title="距本根 M15 收盘">
+          <svg viewBox="0 0 44 44" class="cd-ring">
+            <circle cx="22" cy="22" r="19" class="cd-track" />
+            <circle cx="22" cy="22" r="19" class="cd-prog" id="cdProg" />
+          </svg>
+          <div class="cd-text">
+            <span class="cd-num" id="cdNum">--:--</span>
+            <span class="cd-label" id="cdLabel">本根收盘</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section class="watch-strip" id="marketStrip" aria-label="同时监控" hidden>
+      <div class="watch-label">同时监控<span id="marketCount" class="mono">—</span></div>
+      <div class="watch-list" id="marketList"></div>
+      <button type="button" class="icon-btn watch-add" id="marketAdd" aria-haspopup="dialog" aria-label="批量添加市场" title="批量添加市场">＋<span>批量添加</span></button>
+    </section>
+
+    <!-- ============ 主区 ============ -->
+    <main class="main" id="main">
+      <section class="left">
+        <div class="panel chart-panel" id="m15Panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title"><span class="ph-tag" id="baseTag">M15</span>主图</div>
+            <div class="legend">
+              <span><i style="--c:var(--ema)"></i>EMA20</span>
+              <span><i style="--c:var(--res)"></i>阻力</span>
+              <span><i style="--c:var(--sup)"></i>支撑</span>
+              <span><i style="--c:var(--entry)"></i>入场</span>
+              <span><i style="--c:var(--sl)"></i>止损</span>
+              <span><i style="--c:var(--tp)"></i>止盈</span>
+              <span><b class="vl" style="--c:var(--ev-order)"></b>下单</span>
+              <span><b class="vl" style="--c:var(--ev-fill)"></b>成交</span>
+              <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
+              <span class="lg-heat" id="lgHeat"><i class="heat-sw"></i>挂单热力</span>
+              <span class="lg-vp" id="lgVp"><i style="--c:#a78bfa"></i>成交量分布</span>
+            </div>
+            <div class="ph-actions">
+              <button class="icon-btn" id="fitBtn" title="回到最新一根">
+                <svg viewBox="0 0 24 24"><path d="M5 12h11"/><path d="m12 7 5 5-5 5"/><path d="M20 5v14"/></svg>最新
+              </button>
+              <button class="icon-btn" id="sideBtn" title="收起 / 展开右栏">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>侧栏
+              </button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <canvas class="heat" id="m15Heat"></canvas>
+            <div class="chart" id="m15Chart"></div>
+            <canvas class="overlay" id="m15Overlay"></canvas>
+          </div>
+        </div>
+
+        <div class="panel chart-panel h1-panel" id="h1Panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title"><span class="ph-tag ph-tag-2" id="highTag">H1</span><span id="h1Title">成交量</span></div>
+            <div class="ph-actions">
+              <button class="icon-btn icon-only" id="h1Btn" title="折叠 / 展开 H1">
+                <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <div class="chart" id="h1Chart"></div>
+          </div>
+        </div>
+
+        <div class="summary-line" id="summaryLine">
+          <span class="sl-tag">最近决策</span><span id="summaryText">等待第一次决策…</span>
+          <a class="attrib" href="https://www.tradingview.com/" target="_blank" rel="noopener">Charts · TradingView</a>
+        </div>
+      </section>
+
+      <aside class="panel side" id="side">
+        <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+        <nav class="tabs" id="tabs">
+          <span class="tab-thumb" id="tabThumb"></span>
+          <button class="tab active" data-tab="decision">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>决策
+          </button>
+          <button class="tab" data-tab="position">
+            <svg viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>持仓<i class="tab-dot" id="posDot"></i>
+          </button>
+          <button class="tab" data-tab="timeline">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时间线
+          </button>
+          <button class="tab" data-tab="settings">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>设置
+          </button>
+        </nav>
+        <div class="tab-body">
+          <div class="tab-page active" id="tab-decision">
+            <div id="decCards"></div>
+            <section class="stream-box" id="streamBox">
+              <div class="stream-head">
+                <span class="eq" id="streamEq"><i></i><i></i><i></i><i></i></span>
+                <span class="st-title">AI 实时分析</span>
+                <span class="st-sub" id="streamSub">等待下一根</span>
+              </div>
+              <div class="stream-pane" id="streamPane">
+                <div class="stream-empty" id="streamEmpty">每根 K 线收盘时，AI 的思考和分析会在这里逐字出现。</div>
+              </div>
+            </section>
+          </div>
+          <div class="tab-page" id="tab-position"></div>
+          <div class="tab-page" id="tab-timeline"></div>
+          <div class="tab-page" id="tab-settings"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <dialog class="assist-dialog watch-dialog" id="marketDialog" aria-labelledby="marketTitle">
+    <form id="marketForm">
+      <h2 id="marketTitle">批量添加市场</h2>
+      <label for="marketSourceSelect">数据源</label>
+      <select class="sel" id="marketSourceSelect" required></select>
+      <label for="marketSymbols">品种代码</label>
+      <textarea class="txt" id="marketSymbols" rows="2" autofocus required spellcheck="false" aria-describedby="marketSymbolsHint"></textarea>
+      <p id="marketSymbolsHint" class="assist-dialog-note">多个品种用空格、逗号或换行分隔。</p>
+      <fieldset><legend>监控周期（可多选）</legend><div id="marketIntervals"></div></fieldset>
+      <p id="marketEstimate" class="assist-dialog-note" role="status"></p>
+      <p class="assist-dialog-note">各路独立模拟交易，切换查看不会暂停其他市场。添加后会增加行情请求和模型用量。</p>
+      <p id="marketError" role="alert"></p>
+      <div class="assist-dialog-actions">
+        <button class="icon-btn" type="button" id="marketCancel">取消</button>
+        <button class="icon-btn assist-primary" type="submit" id="marketSubmit">添加监控</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="assist-dialog" id="binanceAssistDialog" aria-labelledby="binanceAssistTitle" aria-describedby="binanceAssistDesc">
+    <h2 id="binanceAssistTitle">这项 AI 辅助功能仅支持币安</h2>
+    <p id="binanceAssistDesc">订单流、期权、挂单热力图和成交量分布目前只能从币安获取。要用这些数据辅助 AI 分析，请先切换到币安数据源，再打开所需的开关。</p>
+    <p class="assist-dialog-note">切换数据源会结束当前模拟局。</p>
+    <div class="assist-dialog-actions">
+      <a class="icon-btn assist-register" href="https://share.note.youdao.com/s/lzDejOv" target="_blank" rel="noopener noreferrer" autofocus>点我去注册币安</a>
+      <button type="button" class="icon-btn assist-primary" id="switchToBinance">切换数据源到币安</button>
+    </div>
+  </dialog>
+  <dialog class="assist-dialog" id="leaveBinanceDialog" aria-labelledby="leaveBinanceTitle" aria-describedby="leaveBinanceDesc">
+    <h2 id="leaveBinanceTitle">切换后将停用币安辅助数据</h2>
+    <p id="leaveBinanceDesc">切换到<span id="leaveBinanceTarget"></span>后，将无法使用订单流、期权、挂单热力图和成交量分布图。AI 仍可分析 K 线，但缺少这些市场信息将会降低决策准确率。</p>
+    <p class="assist-dialog-note">切换数据源还会结束当前模拟局。确定要继续吗？</p>
+    <div class="assist-dialog-actions">
+      <button type="button" class="icon-btn assist-primary" id="keepBinance" autofocus>保留币安数据源</button>
+      <button type="button" class="icon-btn" id="confirmLeaveBinance">继续切换</button>
+    </div>
+  </dialog>
+  <dialog class="assist-dialog" id="feedUnavailableDialog" aria-labelledby="feedUnavailableTitle" aria-describedby="feedUnavailableDesc">
+    <h2 id="feedUnavailableTitle">无法连接行情服务</h2>
+    <p id="feedUnavailableDesc" style="white-space:pre-line"></p>
+    <p class="assist-dialog-note">切换数据源会结束当前模拟局。云服务器的可用性取决于部署地区和网络。</p>
+    <div class="assist-dialog-actions">
+      <button type="button" class="icon-btn assist-primary" id="fallbackToSpot" autofocus>切换回币安现货数据源</button>
+      <a class="icon-btn assist-register" id="feedCloudGuide" href="https://my.feishu.cn/wiki/FuqnwkPwdiCLhQkPloKc7r1lntg" target="_blank" rel="noopener noreferrer">使用云服务器</a>
+    </div>
+  </dialog>
+  <dialog class="assist-dialog" id="tokenGuideDialog" aria-labelledby="tokenGuideTitle">
+    <h2 id="tokenGuideTitle">模型接入说明</h2>
+    <p>本系统对接本地与在线大模型（OpenAI 兼容端点）。在设置页配置 API URL / 模型名 / Key 即可。</p>
+    <p>本地服务（Ollama / vLLM）通常可留空 Key；在线模型需填写对应平台 Key。</p>
+    <form method="dialog" class="assist-dialog-actions">
+      <button type="submit" class="icon-btn assist-primary" autofocus>知道了</button>
+    </form>
+  </dialog>
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/bg.js?v=1"></script>
+  <script src="/static/app.js?v=56"></script>
+</body>
+</html>

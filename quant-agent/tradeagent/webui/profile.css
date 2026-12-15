@@ -1,0 +1,1076 @@
+/* 个人中心：移动优先，桌面居中。
+   配色沿用 style.css 的变量，跟控制台是同一套观感。 */
+
+.pf-body {
+  background: #fff;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.pf {
+  max-width: 640px;
+  margin: 0 auto;
+  padding-bottom: 48px;
+}
+
+/* ---------------- 顶栏 ---------------- */
+.pf-top {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 12px;
+  background: rgba(255, 255, 255, .92);
+  backdrop-filter: saturate(180%) blur(12px);
+  border-bottom: 1px solid var(--line);
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.pf-back {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 24px;
+  line-height: 1;
+  text-decoration: none;
+  padding-bottom: 3px;
+}
+.pf-back:hover { background: var(--bg); }
+
+.pf-title {
+  flex: 1;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.pf-icon-btn {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 16px;
+  cursor: pointer;
+}
+.pf-icon-btn:hover { background: var(--bg); color: var(--text); }
+.pf-icon-btn.spin { animation: pf-spin .7s linear infinite; }
+@keyframes pf-spin { to { transform: rotate(360deg); } }
+
+/* ---------------- 用户身份 ---------------- */
+.pf-user {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 16px 16px;
+}
+
+.pf-avatar {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 56px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: linear-gradient(140deg, #2a5bd7, #6b8ff0);
+  color: #fff;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  box-shadow: 0 2px 8px rgba(42, 91, 215, .25);
+}
+.pf-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+.pf-user-main { min-width: 0; }
+
+.pf-user-main h1 {
+  margin: 0 0 8px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -.2px;
+}
+
+.pf-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.pf-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 11px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pf-badge.ok { background: #e6f5ec; color: #0f7a42; }
+.pf-badge.warn { background: #fdf2e0; color: #9a6200; }
+.pf-badge.danger { background: #fdeaea; color: #c02626; }
+.pf-badge.plain { background: #f0f2f5; color: #5a6472; }
+
+/* ---------------- 区块 ---------------- */
+.pf-block { padding: 0 16px; }
+
+.pf-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.pf-block-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pf-link {
+  font-size: 12px;
+  color: var(--text-dim);
+  text-align: right;
+}
+.pf-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 实盘 / 模拟盘切换：滑块式分段控件。
+   两个账户的钱完全独立，切错环境的代价是"对着模拟盘的数字做实盘决策"，
+   所以按钮要够显眼、当前态要够明确。 */
+.pf-env {
+  position: relative;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg, #f4f5f7);
+  border: 1px solid var(--line);
+  user-select: none;
+}
+.pf-env-btn {
+  position: relative;
+  z-index: 1;
+  min-width: 52px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color .15s ease;
+}
+.pf-env-btn.on { color: var(--text); font-weight: 600; }
+.pf-env-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  height: calc(100% - 4px);
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .12);
+  transition: transform .18s ease;
+  pointer-events: none;
+}
+.pf-env[data-env="live"] .pf-env-thumb {
+  background: #fff3f0;
+  box-shadow: 0 1px 3px rgba(220, 38, 38, .18);
+}
+.pf-env.busy { opacity: .55; pointer-events: none; }
+
+/* 今日盈亏 */
+.pf-pnl {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.pf-pnl-label { color: var(--text-dim); }
+/* 实时标记：3 秒刷新的心跳。绿点在动 = 数据是活的；
+   变灰 = 连续刷新失败。没有这个指示，用户没法区分"没变化"和"不刷新了"。 */
+.pf-pnl-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #16a34a;
+  transform: translateY(-1px);
+}
+.pf-pnl-live i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pf-pulse 1.8s ease-in-out infinite;
+}
+.pf-pnl-live.stale { color: #9aa1ab; }
+.pf-pnl-live.stale i { animation: none; }
+@keyframes pf-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.8); }
+}
+.pf-pnl-val { font-size: 17px; font-weight: 600; }
+.pf-pnl-val.up, .pf-pnl-pct.up { color: var(--up, #e5342b); }
+.pf-pnl-val.down, .pf-pnl-pct.down { color: var(--down, #16a34a); }
+.pf-pnl-val.flat, .pf-pnl-pct.flat { color: var(--text-dim); }
+.pf-pnl-pct { font-size: 13px; }
+.pf-pnl-info {
+  flex-basis: 100%;
+  font-size: 11.5px;
+  color: #8a929e;
+  margin-top: -2px;
+}
+
+/* ---------------- 资产 ---------------- */
+.pf-asset { padding: 16px 0 4px; }
+
+.pf-asset-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.pf-caret { font-size: 11px; transition: transform .15s ease; }
+.pf-caret.collapsed { transform: rotate(180deg); }
+
+.pf-asset-value {
+  margin: 10px 0 2px;
+  font-size: 40px;
+  line-height: 1.1;
+  font-weight: 700;
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+}
+.pf-asset-value.zero { color: var(--text-dim); }
+.pf-asset-value.na { color: #b0b6c0; font-size: 32px; }
+
+.pf-asset-cny {
+  font-size: 14px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-asset-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #8a929e;
+}
+.pf-asset-meta span::before { content: "·"; margin-right: 6px; color: #c7ccd4; }
+.pf-asset-meta span:first-child::before { content: ""; margin: 0; }
+
+/* 0 元诊断条 —— 截图上那个 0.00 不加解释，是它最难受的地方 */
+.pf-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fdf6e8;
+  border: 1px solid #f3e2be;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #7a5200;
+}
+.pf-warn.err { background: #fdeeee; border-color: #f6cfcf; color: #a32525; }
+.pf-warn b { font-weight: 600; }
+.pf-warn span { color: inherit; opacity: .82; }
+/* display:flex 会盖掉 UA 的 [hidden]{display:none}，必须显式压回去 ——
+   否则诊断条没内容时也会留一条空黄框。 */
+.pf-warn[hidden] { display: none; }
+/* 槽位第二行：评估心跳 / 收线倒计时 */
+.pf-strat-tell {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #8a929e;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 资产拆解 */
+/* ---------------- 五账户分布 ----------------
+   WEEX 有 SPOT / FUTURES / FUNDING / EARN / COPY_TRADE 五个钱包。
+   总额有钱但合约账户是 0，是最常见的「下不了单」原因，
+   所以把分布画成条，一眼能看出钱卡在哪个口袋。 */
+.pf-accounts {
+  padding: 2px 0 10px;
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+}
+
+/* display 类样式会盖掉 UA 的 [hidden]{display:none}，必须显式声明，
+   否则空容器会撑着一条空线（这个坑之前踩过一次） */
+.pf-accounts[hidden] { display: none; }
+
+.pf-acc-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin: 10px 0 6px;
+}
+
+.pf-acc-sum { font-variant-numeric: tabular-nums; color: var(--text); }
+
+.pf-acc-row {
+  display: grid;
+  grid-template-columns: 76px 1fr 84px;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.pf-acc-name { font-size: 13px; color: var(--text); }
+
+.pf-acc-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.pf-acc-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--brand);
+}
+
+.pf-acc-val {
+  text-align: right;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.pf-acc-row.muted .pf-acc-name,
+.pf-acc-row.muted .pf-acc-val { color: var(--text-dim); }
+
+.pf-parts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+.pf-parts.collapsed { display: none; }
+
+.pf-part {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.pf-part-label {
+  display: block;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-bottom: 4px;
+}
+.pf-part-value {
+  font-size: 17px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.pf-part-value.up { color: var(--up); }
+.pf-part-value.down { color: var(--down); }
+.pf-part-hint {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: #9aa2ae;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------- 交易所 ---------------- */
+.pf-venues {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pf-venue {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid #f0f2f5;
+}
+.pf-venue:last-child { border-bottom: 0; }
+
+.pf-venue-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: #cfd5de;
+}
+/* 各钱包独立展示：合约/现货/资金互不相加。 */
+.pf-wallet { padding: 10px 0 4px; border-top: 1px solid var(--line); }
+.pf-wallet:first-of-type { border-top: 0; }
+.pf-wallet-head {
+  display: flex; align-items: baseline; gap: 8px;
+  margin: 4px 0 6px;
+}
+.pf-wallet-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.pf-wallet-note { font-size: 11.5px; color: var(--text-dim); }
+.pf-wallet-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; padding: 3px 0;
+}
+.pf-wallet-field { font-size: 12.5px; color: var(--text-dim); }
+.pf-wallet-val {
+  font-size: 14px; color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.pf-wallet-val.up { color: #c02626; }
+.pf-wallet-val.down { color: #16a34a; }
+.pf-wallet-val.muted,
+.pf-wallet-row.muted .pf-wallet-val { color: var(--text-dim); }
+
+/* 圆点：与策略/AI 的 .pf-strat-dot 一致——未登录灰、登录绿。 */
+.pf-venue-icon.live { background: #16a34a; box-shadow: 0 0 0 3px rgba(22, 163, 74, .14); }
+.pf-venue-icon.idle { background: #d1d5db; color: #8b93a0; }
+.pf-venue-icon.error { background: #d1d5db; color: #c02626; }
+
+.pf-venue-main { flex: 1; min-width: 0; }
+.pf-venue-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.pf-venue-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eef1f6;
+  color: #6b7280;
+  font-weight: 500;
+}
+.pf-venue-note {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: #98a0ac;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pf-venue-bal {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  margin-right: 2px;
+}
+
+.pf-chip {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  background: #f2f4f8;
+  color: #4b5563;
+  transition: background .12s ease;
+}
+.pf-chip:hover { background: #e8ebf1; }
+.pf-chip.danger { background: #fdeeee; color: #c0392b; }
+.pf-chip.danger:hover { background: #fbdada; }
+.pf-chip.primary { background: var(--brand-soft); color: var(--brand); }
+.pf-chip.primary:hover { background: #dbe6fb; }
+.pf-chip[disabled] { opacity: .5; cursor: not-allowed; }
+
+/* ---------------- 策略 ---------------- */
+.pf-strats { padding: 4px 0 0; }
+
+.pf-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 0 20px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.pf-play {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1.5px solid #c9cfd8;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  color: #6b7280;
+}
+.pf-play.on { border-color: var(--brand); color: var(--brand); }
+
+.pf-strat {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid #f0f2f5;
+}
+.pf-strat:last-child { border-bottom: 0; }
+
+.pf-strat-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 8px;
+  background: #c9cfd8;
+}
+.pf-strat-dot.on {
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, .14);
+}
+.pf-strat-dot.off { background: #d1d5db; }
+.pf-strat-dot.warn { background: #d9a227; box-shadow: 0 0 0 3px rgba(217, 162, 39, .14); }
+
+.pf-strat-main { flex: 1; min-width: 0; }
+.pf-strat-name { font-size: 14px; font-weight: 500; }
+.pf-strat-sub {
+  font-size: 11.5px;
+  color: #98a0ac;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pf-strat-state {
+  font-size: 12px;
+  color: var(--text-dim);
+  flex: 0 0 auto;
+}
+.pf-strat-state.on { color: #0f7a42; }
+
+/* ---------------- 原始字段 ---------------- */
+.pf-raw {
+  margin-top: 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafbfc;
+  overflow: hidden;
+}
+.pf-raw summary {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.pf-raw pre {
+  margin: 0;
+  padding: 0 12px 12px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #4b5563;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 320px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.pf-foot {
+  padding: 18px 16px 0;
+  font-size: 11.5px;
+  color: #a3aab5;
+  text-align: center;
+  line-height: 1.6;
+}
+
+@media (max-width: 360px) {
+  .pf-asset-value { font-size: 34px; }
+  .pf-parts { grid-template-columns: 1fr; }
+}
+
+/* ==========================================================================
+   配置弹窗（交易所接入 / AI 大模型接入）
+   照截图还原：白底大圆角卡、右上角 ×、字段标签在上、浅灰描边输入框、
+   底部紫色主按钮。两个弹窗共用一套，避免各写一遍走形。
+   ========================================================================== */
+.pf-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(20, 24, 32, .42);
+  /* 移动端弹出时不让背后的页面跟着滚 */
+  overscroll-behavior: contain;
+}
+.pf-modal[hidden] { display: none; }
+
+.pf-modal-card {
+  width: min(420px, 100%);
+  max-height: calc(100vh - 32px);
+  background: #fff;
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgba(16, 24, 40, .24);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: pfModalIn .18s ease-out;
+}
+@keyframes pfModalIn {
+  from { opacity: 0; transform: translateY(8px) scale(.985); }
+  to   { opacity: 1; transform: none; }
+}
+
+.pf-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+}
+.pf-modal-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: .2px;
+}
+.pf-modal-x {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  border-radius: 8px;
+  color: #9aa1ad;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.pf-modal-x:hover { background: #f2f4f7; color: #4b5563; }
+
+.pf-modal-body {
+  padding: 0 20px 4px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 字段：标签在上，输入框满宽。截图里就是这种"表单纵向堆叠"的观感 */
+.pf-field { margin-bottom: 16px; }
+.pf-field:last-child { margin-bottom: 8px; }
+.pf-field > label {
+  display: block;
+  margin-bottom: 7px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #2f3540;
+}
+.pf-field > label .pf-opt {
+  font-weight: 400;
+  color: #9aa1ad;
+  font-size: 12.5px;
+}
+.pf-field input[type="text"],
+.pf-field input[type="password"],
+.pf-field input[type="number"],
+.pf-field select {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid #e3e6ec;
+  border-radius: 12px;
+  background: #fff;
+  font-size: 14px;
+  color: var(--text);
+  outline: none;
+  transition: border-color .15s, box-shadow .15s;
+  font-family: inherit;
+  appearance: none;
+}
+.pf-field select {
+  /* 自己画箭头：各平台默认箭头样式差异太大，和截图对不上 */
+  background-image: url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' stroke='%238b93a0' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  padding-right: 36px;
+}
+.pf-field input::placeholder { color: #b3b9c4; }
+.pf-field input:focus,
+.pf-field select:focus {
+  border-color: #6c5ce7;
+  box-shadow: 0 0 0 3px rgba(108, 92, 231, .12);
+}
+.pf-field input:disabled { background: #f7f8fa; color: #9aa1ad; }
+
+.pf-field-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #9aa1ad;
+  line-height: 1.5;
+}
+.pf-field-hint.err { color: #c0392b; }
+.pf-field-hint.ok { color: #0f9d58; }
+
+/* 一行两个的紧凑字段（超时 / 上限这种） */
+.pf-field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+/* 开关：长得像 iOS 的那种，比复选框更容易看出当前状态 */
+.pf-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border: 1px solid #e3e6ec;
+  border-radius: 12px;
+  background: #fafbfc;
+}
+.pf-switch-main { min-width: 0; }
+.pf-switch-main b { display: block; font-size: 13.5px; font-weight: 500; }
+.pf-switch-main span { display: block; margin-top: 3px; font-size: 12px; color: #9aa1ad; }
+.pf-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 46px;
+  height: 27px;
+  border: 0;
+  border-radius: 999px;
+  background: #dfe3ea;
+  cursor: pointer;
+  transition: background .18s;
+  padding: 0;
+}
+.pf-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .22);
+  transition: transform .18s;
+}
+.pf-switch[aria-checked="true"] { background: #6c5ce7; }
+.pf-switch[aria-checked="true"]::after { transform: translateX(19px); }
+
+/* 两段式分段控件：给"模拟 / 实盘"这类二选一用。
+   开关只表达开/关，放在这种带名词的场景里会被误读成"该名词没启用"。 */
+.pf-seg {
+  flex: 0 0 auto;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: #eceef2;
+}
+.pf-seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #6b7280;
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.pf-seg-btn:hover { color: #2f3540; }
+.pf-seg-btn.on {
+  background: #fff;
+  color: #2f3540;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .14);
+}
+.pf-seg-btn.on[data-env="live"] { color: #b0342a; }
+
+/* 拿着钥匙去服务商后台的入口。截图里是居中紫色文字 + 箭头 */
+.pf-modal-link {
+  display: block;
+  margin: 2px 0 4px;
+  text-align: center;
+  font-size: 13px;
+  color: #6c5ce7;
+  text-decoration: none;
+  line-height: 1.5;
+}
+.pf-modal-link:hover { text-decoration: underline; }
+.pf-modal-link .arrow { font-size: 11px; margin-left: 2px; }
+
+.pf-modal-foot { padding: 12px 20px 20px; }
+
+.pf-btn-primary {
+  width: 100%;
+  height: 46px;
+  border: 0;
+  border-radius: 12px;
+  background: #6c5ce7;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: .3px;
+  cursor: pointer;
+  transition: background .15s, opacity .15s;
+  font-family: inherit;
+}
+.pf-btn-primary:hover { background: #5b4bd6; }
+.pf-btn-primary:disabled { opacity: .55; cursor: not-allowed; }
+
+/* 次要按钮：测试连接、清除密钥这类。
+   选择器带上 button 是必要的：style.css 里的 `button.danger` 同为 (0,1,1)，
+   而 style.css 在 profile.css 之前加载 —— 只写 .pf-btn-ghost.danger 会被
+   那条红色实心样式压过去，"清除密钥"就变成一个刺眼的大红块。 */
+button.pf-btn-ghost {
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid #e3e6ec;
+  border-radius: 12px;
+  background: #fff;
+  color: #4b5563;
+  font-size: 13.5px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background .15s, border-color .15s;
+}
+button.pf-btn-ghost:hover { background: #f7f8fa; border-color: #d3d8e0; }
+button.pf-btn-ghost:disabled { opacity: .5; cursor: not-allowed; }
+button.pf-btn-ghost.danger {
+  background: #fff;
+  border-color: #f0d4d0;
+  color: #c0392b;
+}
+button.pf-btn-ghost.danger:hover { background: #fdf3f2; border-color: #e8bdb7; }
+
+.pf-modal-actions {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.pf-modal-actions > * { flex: 1; }
+
+/* 弹窗内的状态条：测试结果、保存结果都从这里出 */
+.pf-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.pf-note[hidden] { display: none; }
+.pf-note.ok { background: #eef8f2; color: #0b7a45; }
+.pf-note.err { background: #fdf1f0; color: #b0342a; }
+.pf-note.busy { background: #f4f5f8; color: #5f6673; }
+
+/* 密钥字段：眼睛显示/隐藏 + 复制。按钮绝对定位在输入框右侧，
+   不改变 .pf-field 的纵向节奏，也不把明文塞进可被保存逻辑读取的输入框。 */
+.pf-secret-wrap { position: relative; }
+.pf-secret-wrap > input[type="text"],
+.pf-secret-wrap > input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding-right: 88px;
+}
+/* token 弹窗不在 .pf-field 里，补一份和字段一致的输入框外观。 */
+.pf-modal-body .pf-secret-wrap > input[type="text"],
+.pf-modal-body .pf-secret-wrap > input[type="password"] {
+  height: 44px;
+  padding: 0 88px 0 14px;
+  border: 1px solid #e3e6ec;
+  border-radius: 12px;
+  background: #fff;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  outline: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+.pf-modal-body .pf-secret-wrap > input:focus {
+  border-color: #6c5ce7;
+  box-shadow: 0 0 0 3px rgba(108, 92, 231, .12);
+}
+.pf-secret-tools {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pf-secret-tools[hidden] { display: none; }
+.pf-secret-eye,
+.pf-secret-copy {
+  height: 30px;
+  border: 1px solid #e3e6ec;
+  border-radius: 8px;
+  background: #fff;
+  color: #5f6673;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pf-secret-eye {
+  width: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pf-secret-eye svg { width: 17px; height: 17px; }
+.pf-secret-eye[aria-pressed="true"] {
+  color: #2a5bd7;
+  border-color: #9db7f5;
+  background: #eef2fd;
+}
+.pf-secret-copy { padding: 0 8px; }
+.pf-secret-copy.copied {
+  color: #0b7a45;
+  border-color: #9dd5b7;
+  background: #eef8f2;
+}
+.pf-secret-reveal {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid #f0d48a;
+  border-radius: 8px;
+  background: #fffaf0;
+  color: #4b5563;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pf-secret-reveal[hidden] { display: none; }
+.pf-secret-reveal code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+
+/* 已保存密钥的回显行：打码值 + 长度，让用户确认"填的是这把" */
+.pf-key-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #9aa1ad;
+}
+.pf-key-state code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #4b5563;
+  background: #f4f5f8;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+/* 策略库卡片上的分数徽章（控制台用，样式放这里一起管） */
+.lib-score {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f2f4f7;
+  color: #6b7280;
+}
+.lib-score b { font-size: 13px; }
+.lib-score.a { background: #eaf7ef; color: #0b7a45; }
+.lib-score.b { background: #eef2fd; color: #2a5bd7; }
+.lib-score.c { background: #fdf6e8; color: #a06a00; }
+.lib-score.d { background: #fdf1f0; color: #b0342a; }
+.lib-score .na { font-weight: 400; opacity: .75; }
+.lib-score .ago { font-weight: 400; opacity: .7; font-size: 10.5px; }
+
+/* 累计盈利行：与今日盈亏行同款布局，标签左、数字右。 */
+.pf-pnl-cum {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+}
+.pf-pnl-cum .pf-pnl-label { flex: 1; }
+.pf-pnl-cum-val {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.pf-pnl-cum-val.up { color: #c02626; }
+.pf-pnl-cum-val.down { color: #16a34a; }
+.pf-pnl-cum-val.flat { color: var(--text-dim); }
+.pf-pnl-cum-info { font-size: 11.5px; color: #98a0ac; }
+
+/* ================= 桌面端适配 =================
+   默认样式是移动优先（窄列 640px），这里在 ≥768px 时放宽成桌面版，
+   让个人中心在电脑浏览器里不再是"手机窄列"。 */
+
+@media (min-width: 768px) {
+  /* 容器放宽，居中，留出侧边呼吸 */
+  .pf {
+    max-width: 920px;
+    padding: 0 24px 64px;
+  }
+  /* 顶栏跟主容器同宽，避免出现"顶栏窄、内容宽"的错位 */
+  .pf-top {
+    max-width: 920px;
+    padding: 0 24px;
+    height: 56px;
+  }
+  /* 用户身份区：更大头像 + 上下留白 */
+  .pf-user {
+    padding: 24px 0 20px;
+    gap: 16px;
+  }
+  /* 内容块横向留白，卡片感更强 */
+  .pf-block {
+    padding: 0 24px;
+    margin-bottom: 8px;
+  }
+  /* 资产数字放大，桌面端视觉重心 */
+  .pf-asset-value { font-size: 40px; }
+  .pf-pnl-val { font-size: 22px; }
+}
+
+@media (min-width: 1100px) {
+  /* 超宽屏（≥1100px）：钱包分布 + 部分统计可考虑分栏，
+     这里保守只放宽容器，保持单列滚动，避免破坏既有 JS 渲染。 */
+  .pf { max-width: 1000px; }
+  .pf-top { max-width: 1000px; }
+}

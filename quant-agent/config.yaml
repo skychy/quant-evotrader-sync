@@ -1,0 +1,201 @@
+# 本地/软路由运行配置（key 走 .env，已在 .gitignore 里）。
+#
+# symbol 写 ccxt 格式（BTC/USDT:USDT）即可 —— WeexBroker 会归一成 WEEX 原生
+# 的裸代码（BTCUSDT）再发请求。但**别在配置里直接写 BTC**，那样归一化之后
+# 还是 BTC，下单会被服务端拒掉。
+#
+# 密钥三件套在网页版 WEEX →「账户」→「API 管理」创建：
+#   Passphrase 只能字母数字；合约权限要手动勾（默认只读）；提现权限别开。
+exchange:
+  id: weex                  # weex | binance | okx | bybit | gate
+  # 改为 gate 时，配置加载层会强制使用 GATE_API_KEY / GATE_API_SECRET /
+  # GATE_PASSPHRASE，并清空 WEEX 的 base_url；不会读取下面的 EX_API_*。
+  market_type: swap
+  symbol: BTC/USDT:USDT
+  sandbox: true             # 先在模拟盘跑通
+  default_leverage: 5
+  api_key_env: EX_API_KEY
+  api_secret_env: EX_API_SECRET
+  passphrase_env: EX_PASSPHRASE
+  base_url: https://api-contract.weex.com
+  # taker 手续费（bps，万分之一）。成交明细拿不到时按它估成本，
+  # 交易流水里的「手续费」是估算值，真实扣款以交易所账单为准。
+  taker_fee_bps: 5.0
+
+  # ---- 出网 ----------------------------------------------------------------
+  # WEEX 的 API 域名在国内**只是 DNS 被污染**（解析成 31.13.x.x 的 Facebook 段），
+  # IP 层没有封锁：拿到真实 IP 直连是 200，0.19 秒返回。
+  # 所以填了下面的 dns_seed 就不需要任何代理软件。
+  #
+  # 如果哪天改 IP 了（CloudFront 会换），表现为「连接超时」，
+  # 用代理跑一次这个就能拿到新 IP：
+  #   curl -x http://127.0.0.1:7168 -H "accept: application/dns-json" \
+  #     "https://cloudflare-dns.com/dns-query?name=api-contract.weex.com&type=A"
+  proxy: "direct"           # direct = 不探测代理；留空 = 自动探测系统代理
+  dns_seed:
+    api-contract.weex.com:
+      - 52.85.132.108
+      - 52.85.132.125
+    api-spot.weex.com:
+      - 18.238.96.87
+      - 18.238.96.100
+      - 18.238.96.40
+      - 18.238.96.43
+    # 模拟盘（合约仿真）。官方 2026-10-15 上线，路径/参数/签名与实盘完全一致，
+    # 只换域名。sandbox: true 时 broker 自动指到这里。
+    api-sim.weex.com:
+      - 52.85.132.24
+      - 52.85.132.57
+      - 52.85.132.88
+      - 52.85.132.43
+    # WebSocket 公共行情。ws 域名同样被 DNS 污染，种子里不能漏。
+    ws-spot.weex.com:
+      - 18.155.173.118
+      - 18.155.173.78
+      - 18.155.173.99
+    ws-contract.weex.com:
+      - 18.238.96.114
+      - 18.238.96.74
+      - 18.238.96.116
+
+# 风控是硬编码上限，这里的值只能更小不能更大
+risk:
+  max_leverage: 5
+  max_risk_per_trade: 0.02      # 单笔最多亏 2% 总权益
+  max_margin_pct: 0.25          # 单仓保证金不超过 25% 权益
+  max_daily_drawdown: 0.06      # 日回撤 6% 熔断停开仓（组合级，一熔全停）
+  max_open_positions: 3         # 并发持仓上限，应 >= 同时启用的槽位数
+  min_stop_pct: 0.004
+  max_stop_pct: 0.05
+  maintenance_margin_rate: 0.005
+  liq_buffer_pct: 0.002
+  protection_stop_pct: 0.02
+  signal_cooldown_sec: 300      # 同方向信号冷却，防止损后立刻反手
+
+runtime:
+  # poll_interval_sec 不能太小：每 tick 要发 equity + positions + open_orders
+  # + 每个槽位一次 K 线，WEEX 限流 10 次/秒。3 秒 × 3 槽位 ≈ 2.3 次/秒，安全。
+  # 槽位加到 6 个就把这个调到 5 秒以上，否则会撞限流，退避之后 tick 会卡住。
+  poll_interval_sec: 3
+  bar_timeframe: 1m
+  bar_limit: 200
+  heartbeat_file: data/heartbeat
+  state_file: data/state.json
+  dry_run: true                 # 上线第一周保持 true，只看告警不下单
+  log_level: INFO
+  strategy_enabled: true
+  # 进程日志落盘（排障用）。留空 = 只打 stdout。8MB × 5 份后自动轮转。
+  log_file: data/tradeagent.log
+  log_max_mb: 8
+  log_backups: 5
+  # 交易流水（复盘/对账用）。只追加、不轮转、不删。
+  #   data/trades.log    一行一笔，`grep 亏损` 捞出所有亏损单
+  #   data/trades.jsonl  一行一 JSON，`jq` 直接算总和
+  trade_log: data/trades.log
+  trade_jsonl: data/trades.jsonl
+
+api:
+  host: 127.0.0.1
+  port: 8787
+  token_env: AGENT_API_TOKEN
+
+# 策略库有 18 个策略，name 选一个，params 只写该策略支持的参数（不写则用默认值）。
+# 完整清单：curl -H "X-Agent-Token: $TOKEN" http://127.0.0.1:8787/api/strategies
+#   趋势跟随  ema_cross / trend_pullback / macd_cross / donchian_break / supertrend
+#             keltner_break / dual_thrust / adx_trend
+#   均值回归  boll_revert / atr_revert / rsi_reversal / zscore_revert / stoch_reversal / mean_dev
+#   动量突破  roc_momentum / momentum_break / boll_breakout / squeeze_break
+#
+# 下面是"单槽位"时代的写法，仍然生效：如果没写 slots，引擎会把它当成唯一的槽位。
+
+# 组合层预算：所有槽位加起来不能超过这里。这是多策略并行的唯一耦合点。
+portfolio:
+  default_slot_risk: 0.01       # 单槽位默认单笔风险 = 权益 1%
+  max_total_risk: 0.04          # 全部槽位同时在险金额合计 ≤ 权益 4%
+  max_gross_margin_pct: 0.60    # 全部仓位保证金合计 ≤ 权益 60%
+  max_slots: 4                  # 同时运行的槽位数上限
+
+# 多策略并行：一个账户，一条趋势 + 一条回归，各跑各的，互不干扰。
+# 铁律：不同槽位禁止同一标的（单向持仓模式下会互相平掉对方仓位）。
+#
+# risk_pct 不要凭感觉填。先跑一次回测，看「组合层建议」里按相关矩阵反推出来的
+# 数字（Web 页面 / QQ「风险预算」/ GET /api/portfolio/alloc 三处都能看到），
+# 再把这里的值改过去。两个槽位各填 1% 不代表分散 —— 如果它们相关性 0.8，
+# 实际是同一个仓位下了两遍。
+slots:
+  - id: trend-btc
+    symbol: BTC/USDT:USDT
+    enabled: true
+    risk_pct: 0.015             # 趋势策略止损宽，单笔风险给 1.5%
+    strategy:
+      name: ema_cross           # 趋势跟随
+      timeframe: 15m            # 趋势要慢周期，1m 全是噪音
+      stop_pct: 0.020
+      params:
+        fast: 20
+        slow: 60
+
+  - id: revert-eth
+    symbol: ETH/USDT:USDT
+    enabled: true
+    risk_pct: 0.010             # 回归策略止损窄，单笔风险给 1%
+    strategy:
+      name: boll_revert         # 均值回归
+      timeframe: 5m             # 回归要快周期，抓的是短期偏离
+      stop_pct: 0.008
+      params:
+        period: 20
+        multiplier: 2.0
+
+  - id: break-sol
+    symbol: SOL/USDT:USDT
+    enabled: false              # 先留空槽位，观察上面两个跑稳了再开
+    risk_pct: 0.010
+    strategy:
+      name: donchian_break      # 动量突破
+      timeframe: 1h
+      stop_pct: 0.025
+      params:
+        period: 20
+
+# 个人中心（/profile）的展示配置：纯展示，不影响任何交易逻辑。
+ui:
+  operator: Skychy            # 昵称
+  level: 普通用户              # 等级标签
+  avatar: ""                  # 头像 URL，留空则用昵称首字
+  fx_usdt_cny: 7.13           # 1 USDT ≈ ? CNY。离线环境不联网取汇率，手填
+  show_raw_balance: true      # 展开余额接口的原始字段（资产显示 0.00 时靠它定位）
+
+# AI 复核：策略打分的**可选旁路**，只出意见，不改分数、不影响下单。
+#
+# 默认关闭是有意的：
+#   - 没配 key 就发请求只会得到一堆 401 告警
+#   - 规则打分本身是确定的、可复现的、零成本、离线可跑，AI 只是第二意见
+#   - 任何失败（没 key / 超时 / 返回垃圾）都会自动降级回纯规则打分
+#
+# 这一段的字段都能在个人中心 →「AI 大模型」弹窗里改，改完热生效。
+# 密钥**不要写在这里** —— 走 .env 的 ai.api_key_env，或直接在弹窗里填
+# （弹窗填的会写进 .env，永不写进 state.json）。
+ai:
+  enabled: false              # 打开后打分时才会调用模型
+  provider: deepseek          # deepseek | qwen | kimi | zhipu | openai | custom
+  base_url: ""                # 留空 = 用 provider 预设（走的都是 OpenAI 兼容端点）
+  model: ""                   # 留空 = 用 provider 预设
+  api_key_env: AI_API_KEY     # 密钥所在的环境变量名（由 .env 载入）
+  timeout_sec: 30             # 模型响应慢就调大；超时会降级而不是卡住打分
+  max_tokens: 1200            # 复核输出是固定结构的 JSON，1200 足够
+  temperature: 0.2            # 复核要稳定判断，同一份打分问两次不能给相反结论
+
+# QQ 官方机器人：网页配置 + WebSocket 收消息 + WEEX 告警/Gate 新闻推送。
+# AppSecret 只放 .env 的 QQ_APP_SECRET；这里和 state.json 都不保存密钥。
+qq:
+  enabled: false
+  app_id: ""
+  app_secret_env: QQ_APP_SECRET
+  admin_openids: ""           # user OpenID，多个用逗号分隔；留空时仅允许查询
+  push_targets: ""            # user:OPENID,group:OPENID
+  push_alerts: true
+  push_gate_news: true
+  news_interval_sec: 300
+  agent_url: "http://127.0.0.1:8787"
+  token_env: AGENT_API_TOKEN

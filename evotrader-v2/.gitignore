@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+/sim/local_dates.json
+
+# 运行产物
+data/market_snapshots.sqlite3*
+episodes/*.json
+episodes.csv
+knowledge/cards/*.jsonl
+knowledge/cards/*.jsonl.tmp
+*.log
+
+# 保留目录占位
+!episodes/.gitkeep
+!knowledge/cards/.gitkeep
+
+# 回放器里临时复制的局数据（运行产物）
+viz/ep_*.json
+
+# ʵ�����в���
+episodes_live/
+knowledge/cards_live/
+knowledge/cards/compressed_out/
+viz/index.json
+
+# 用户在设置页填的模型 base/model/key（含密钥，绝不提交）
+web/.model_cfg.json
+
+# 实战页的设置存盘和挂单热力图存盘（本机运行数据，不提交）
+web/.live_settings.json
+web/.multi_settings.json
+web/.heat_m*_cache.jsonl
+web/.heat_cache.jsonl
+web/.heat_spot_cache.jsonl
+web/*.tmp
+
+# 本地启动脚本（含本机路径，不开源）；公开的通用启动器除外
+*.bat
+!start_trader.bat
+
+# 回放验证工具（不开源，仅本地）
+web/replay_live.py
+web/static/replay_live.html
+
+# 回测统计/报告脚本与数据（胜率、盈亏比等，不开源）
+sim/report.py
+sim/labels_report.py
+sim/cards_stat.py
+sim/backtest_exit.py

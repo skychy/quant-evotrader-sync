@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>进化交易员 · EvoTrader</title>
+  <link rel="stylesheet" href="/evolve.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">ET</span>
+      <div>
+        <h1>进化交易员 <span class="brand-en">EvoTrader</span></h1>
+        <p class="sub">策略生成 · 回测验证 · 逐代淘汰 · 实时推演</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <a class="back-link" href="/" title="返回主控制台">← 主控制台</a>
+      <span id="mode-badge" class="badge badge-learning">学习模式</span>
+      <input id="token" class="token-input" type="password" placeholder="令牌（可选）" />
+      <button id="btn-refresh" class="btn ghost">刷新</button>
+    </div>
+  </header>
+
+  <div id="risk-banner" class="risk-banner">
+    当前为学习模式：只使用历史/公开行情做回测与进化，不产生任何订单。
+  </div>
+
+  <main class="layout">
+    <!-- 实时推演（深色终端面板） -->
+    <section class="card live-card">
+      <div class="card-head dark-head">
+        <h2>实时推演 <span class="live-dot" id="live-dot"></span></h2>
+        <span id="live-seq" class="live-seq mono">seq 0</span>
+      </div>
+      <div class="live-stats">
+        <div class="lstat"><span>阶段</span><b id="live-phase">空闲</b></div>
+        <div class="lstat"><span>当前代</span><b id="live-gen">-</b></div>
+        <div class="lstat"><span>候选进度</span><b id="live-candidate">-</b></div>
+        <div class="lstat"><span>本轮最佳</span><b id="live-best">-</b></div>
+        <div class="lstat"><span>LLM</span><b id="live-llm">-</b></div>
+      </div>
+      <div class="progress"><div id="live-bar" class="progress-bar" style="width:0%"></div></div>
+      <canvas id="live-spark" class="live-spark" height="56"></canvas>
+      <div id="live-log" class="live-log mono"><span class="ev-dim">等待运行…</span></div>
+      <p class="live-foot">运行中每 1.5 秒增量拉取事件；只展示参数名、分数与错误摘要，不展示 Key 或完整 prompt。</p>
+    </section>
+
+    <!-- 状态与控制 -->
+    <section class="card status-card">
+      <h2>运行状态与控制</h2>
+      <div class="grid-2 tight">
+        <div class="kv"><span>阶段</span><b id="st-phase">-</b></div>
+        <div class="kv"><span>已完成代际</span><b id="st-gen">-</b></div>
+        <div class="kv"><span>历史最佳得分</span><b id="st-best">-</b></div>
+        <div class="kv"><span>执行器</span><b id="st-exec">未接入</b></div>
+        <div class="kv"><span>行情源</span><b id="st-source">-</b></div>
+        <div class="kv"><span>QQ 通知</span><b id="st-notify">-</b></div>
+      </div>
+      <p id="st-error" class="error hidden"></p>
+      <div class="row start-row">
+        <label class="inline">代数
+          <input id="in-generations" type="number" min="1" max="50" value="3" />
+        </label>
+        <button id="btn-start" class="btn primary">开始进化</button>
+        <button id="btn-stop" class="btn danger">停止</button>
+      </div>
+
+      <h3>模式切换</h3>
+      <div class="row">
+        <select id="sel-mode">
+          <option value="learning">learning · 学习（默认，仅回测）</option>
+          <option value="paper">paper · 纸面成交（不下单）</option>
+          <option value="live">live · 实盘下单（需双重批准）</option>
+        </select>
+        <input id="in-confirm" placeholder="确认词 PAPER / LIVE" />
+        <button id="btn-mode" class="btn">切换</button>
+      </div>
+      <p class="hint">paper 按回测规则在最新行情做纸面成交并记账（不下单）；live 需配置 live_enabled=true 且 live.order_enabled=true，并经确认词 LIVE 双重批准后才会真实下单。默认为学习模式，任何下单默认关闭。</p>
+
+      <details class="live-config-card">
+        <summary><h3 class="summary-h3">下单配置（paper 纸面成交 / live 真实下单）</h3></summary>
+        <div class="grid-2">
+          <label class="check-line">
+            <input id="in-paper-enabled" type="checkbox" /> paper 纸面成交推演（不下单）
+          </label>
+          <label>paper 初始权益（USDT）
+            <input id="in-paper-equity" type="number" min="1" max="1000000" value="1000" />
+          </label>
+          <label class="check-line">
+            <input id="in-order-enabled" type="checkbox" /> live 真实下单（需确认词 LIVE）
+          </label>
+          <label>确认词（开启 live 下单时必填）
+            <input id="in-live-confirm" type="password" placeholder="输入 LIVE" />
+          </label>
+          <label>交易对（ccxt 符号）
+            <input id="in-live-symbol" placeholder="BTC/USDT:USDT" />
+          </label>
+          <label>杠杆（1~125）
+            <input id="in-live-leverage" type="number" min="1" max="125" value="5" />
+          </label>
+          <label>单笔名义额（USDT）
+            <input id="in-live-notional" type="number" min="1" max="10000" value="20" />
+          </label>
+          <label>单笔名义额占权益上限（%）
+            <input id="in-live-maxnotional" type="number" min="0.1" max="100" value="20" />
+          </label>
+          <label>最大同时持仓数
+            <input id="in-live-maxpos" type="number" min="1" max="20" value="3" />
+          </label>
+          <label>当日亏损上限（%）
+            <input id="in-live-maxdd" type="number" min="0.1" max="100" value="6" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="btn-live-save" class="btn primary">保存下单配置</button>
+          <span id="live-config-state" class="hint"></span>
+        </div>
+        <p class="hint">live 真实下单默认关闭；开启需输入确认词 LIVE 且 broker 可用（连到控制台 WEEX）。sandbox=true 走 api-sim 模拟盘，sandbox=false 走 api-contract 实盘。所有下单都过风控护栏（单笔名义额/持仓数/当日亏损）。</p>
+      </details>
+    </section>
+
+    <!-- 当前冠军 -->
+    <section class="card champion-card">
+      <h2>当前冠军</h2>
+      <pre id="champion-box" class="mono champion-box">尚未产生冠军</pre>
+    </section>
+
+    <!-- 数据源配置 -->
+    <section class="card data-card">
+      <div class="card-head">
+        <h2>数据源配置</h2>
+        <span id="data-state" class="chip">—</span>
+      </div>
+      <div class="grid-2">
+        <label>行情源
+          <select id="sel-source">
+            <option value="binance">binance · 币安公开行情（learning 默认）</option>
+            <option value="weex">weex · WEEX 公开合约（paper/live 推荐）</option>
+            <option value="console">console · 控制台本地历史（只读）</option>
+            <option value="synthetic">synthetic · 合成数据（离线冒烟）</option>
+          </select>
+        </label>
+        <label>周期
+          <select id="sel-interval">
+            <option>1m</option><option>3m</option><option>5m</option>
+            <option>15m</option><option>30m</option><option>1h</option>
+            <option>2h</option><option>4h</option><option>6h</option>
+            <option>8h</option><option>12h</option><option>1d</option>
+          </select>
+        </label>
+        <label>标的（逗号分隔，1~5 个）
+          <input id="in-symbols" placeholder="BTCUSDT,ETHUSDT" />
+        </label>
+        <label>K 线根数（200~1500；WEEX 最多 1000）
+          <input id="in-bars" type="number" min="200" max="1500" value="1200" />
+        </label>
+        <label class="wide">console 历史数据目录（仅 console 源使用，留空自动探测）
+          <input id="in-console-dir" placeholder="<项目根>/backtest_data" />
+        </label>
+      </div>
+      <div class="row">
+        <button id="btn-data-save" class="btn primary">应用数据配置</button>
+        <span id="data-hint" class="hint inline-hint"></span>
+      </div>
+      <p class="hint">learning 推荐 binance 公开行情；paper/live 推荐 weex 或 console 历史数据。数据只用于回测与进化，不读取账户、不产生订单。</p>
+    </section>
+
+    <!-- 控制台账户概览（服务端只读聚合） -->
+    <section class="card console-card span2">
+      <div class="card-head">
+        <h2>控制台账户概览 <span class="tag">只读</span></h2>
+        <div class="console-links">
+          <a href="/positions">仓位</a><a href="/trades">成交</a><a href="/pnl">盈亏</a><a href="/risk">风控</a><a href="/profile">配置</a>
+        </div>
+        <span id="console-state" class="chip">—</span>
+      </div>
+      <div id="console-body" class="console-body">
+        <p class="hint">尚未拉取。</p>
+      </div>
+    </section>
+
+    <!-- AI 最近决策 -->
+    <section class="card decisions-card span2">
+      <div class="card-head">
+        <h2>AI 最近决策 <span class="tag" id="dec-count">0</span></h2>
+        <span class="hint">每代自动生成；只含回测数字与参数，不代表未来收益。</span>
+      </div>
+      <div id="decisions-grid" class="cards-grid">
+        <p class="empty">暂无决策卡，运行一代后自动生成。</p>
+      </div>
+    </section>
+
+    <!-- 经验卡库 -->
+    <section class="card exp-card">
+      <div class="card-head">
+        <h2>经验卡库 <span class="tag" id="exp-count">0</span></h2>
+        <select id="sel-exp-mark" class="mini-select">
+          <option value="">全部</option>
+          <option value="star">星标</option>
+          <option value="useful">有用</option>
+          <option value="ignored">忽略</option>
+        </select>
+      </div>
+      <div id="exp-list" class="exp-list">
+        <p class="empty">暂无经验卡。</p>
+      </div>
+      <button id="btn-exp-more" class="btn ghost hidden">加载更多</button>
+    </section>
+
+    <!-- ASSIST -->
+    <section class="card assist-card">
+      <div class="card-head">
+        <h2>ASSIST · AI 辅助</h2>
+        <span id="assist-state" class="chip">—</span>
+      </div>
+      <textarea id="assist-q" rows="3" maxlength="800"
+        placeholder="例如：当前冠军为什么有效？样本内外的差异怎么看？"></textarea>
+      <div class="row">
+        <button id="btn-assist" class="btn primary">提问</button>
+        <span class="hint">只读解释；问题与回答不落盘、不写入事件流。</span>
+      </div>
+      <pre id="assist-a" class="assist-a mono hidden"></pre>
+    </section>
+
+    <!-- 大模型配置 -->
+    <details class="card llm-card span2">
+      <summary><h2 class="summary-h2">大模型配置（OpenAI 兼容 · 主端点 + 在线兜底）</h2></summary>
+      <div class="grid-2">
+        <label>主端点 base_url
+          <input id="in-base-url" placeholder="http://127.0.0.1:11434/v1" />
+        </label>
+        <label>主端点模型名
+          <input id="in-model" placeholder="qwen2.5:14b" />
+        </label>
+        <label>主端点 api_key（可选；留空=不修改）
+          <input id="in-api-key" type="password" placeholder="本地服务通常留空" />
+        </label>
+        <label>超时（秒）
+          <input id="in-timeout" type="number" min="5" max="600" value="60" />
+        </label>
+        <label>max_tokens（思考模型需 ≥ 2048）
+          <input id="in-max-tokens" type="number" min="256" max="16384" value="4096" />
+        </label>
+        <label>每代 LLM 候选数
+          <input id="in-per-round" type="number" min="0" max="6" value="2" />
+        </label>
+        <label class="check-line">
+          <input id="in-llm-enabled" type="checkbox" /> 启用 LLM 生成/变异
+        </label>
+      </div>
+
+      <h3>在线兜底（primary 失败时自动切换）</h3>
+      <div class="grid-2">
+        <label class="check-line">
+          <input id="in-fb-enabled" type="checkbox" /> 启用 fallback
+        </label>
+        <label>名称
+          <input id="in-fb-name" placeholder="fallback" />
+        </label>
+        <label>fallback base_url
+          <input id="in-fb-base-url" placeholder="https://api.example.com/v1（示例）" />
+        </label>
+        <label>fallback 模型名
+          <input id="in-fb-model" placeholder="gpt-4o-mini（示例）" />
+        </label>
+        <label>fallback api_key（留空=不修改）
+          <input id="in-fb-api-key" type="password" placeholder="保存在 .env，不回显" />
+        </label>
+        <label>fallback 超时（秒）
+          <input id="in-fb-timeout" type="number" min="5" max="600" value="60" />
+        </label>
+      </div>
+
+      <div class="row">
+        <button id="btn-llm-save" class="btn primary">保存配置</button>
+        <button id="btn-llm-test" class="btn ghost">测试连接</button>
+        <span id="llm-state" class="hint"></span>
+      </div>
+      <div id="llm-provider-state" class="provider-state mono"></div>
+      <p class="hint">Key 只存工作目录 .env（EVOLVE_LLM_API_KEY / EVOLVE_LLM_FALLBACK_API_KEY），页面与接口只回显打码值；LLM 全部不可用时自动回退为纯随机变异，不中断进化。</p>
+    </details>
+
+    <!-- 每代结果 -->
+    <section class="card results-card span2">
+      <h2>每代进化结果</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>代</th><th>时间</th><th>冠军</th><th>得分</th>
+              <th>平均收益%</th><th>胜率%</th><th>回撤%</th>
+              <th>交易数</th><th>样本外得分</th><th>来源</th><th>LLM</th>
+            </tr>
+          </thead>
+          <tbody id="results-body">
+            <tr><td colspan="11" class="empty">暂无数据</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 当前种群 -->
+    <section class="card pop-card span2">
+      <h2>当前种群</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>名称</th><th>来源</th><th>得分</th><th>平均收益%</th>
+                <th>胜率%</th><th>回撤%</th><th>交易数</th></tr>
+          </thead>
+          <tbody id="pop-body">
+            <tr><td colspan="7" class="empty">暂无数据</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    进化交易员 EvoTrader · 与控制台 strategies 完全独立 · 学习进化不产生任何订单
+  </footer>
+
+  <script src="/evolve.js"></script>
+</body>
+</html>

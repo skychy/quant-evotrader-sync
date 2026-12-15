@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>交易记录 · TradeQuant</title>
+<link rel="stylesheet" href="/style.css" />
+<style>
+body { padding: 20px 28px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+.nav { display: flex; align-items: center; gap: 20px; margin-bottom: 20px; border-bottom: 1px solid #e4e7ec; padding-bottom: 14px; }
+.nav a { color: #6b7280; text-decoration: none; font-size: 14px; padding: 6px 12px; border-radius: 6px; }
+.nav a:hover { background: #f0f2f5; }
+.nav a.active { background: #2a5bd7; color: #fff; }
+.nav a.home { font-weight: 600; color: #1b1f24; }
+.page-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.page-head h1 { font-size: 22px; font-weight: 650; color: #1b1f24; margin: 0; }
+.filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
+.filters select, .filters input { padding: 7px 12px; border: 1px solid #e4e7ec; border-radius: 6px; font-size: 13px; background: #fff; color: #1b1f24; }
+.stat-bar { display: flex; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
+.stat-item { background: #fff; border: 1px solid #e4e7ec; border-radius: 8px; padding: 14px 18px; min-width: 150px; }
+.stat-item .label { font-size: 12px; color: #6b7280; }
+.stat-item .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+.card { background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.04); overflow: hidden; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+thead { background: #fafbfc; }
+th { padding: 10px 14px; text-align: left; color: #6b7280; font-weight: 600; border-bottom: 1px solid #e4e7ec; white-space: nowrap; }
+td { padding: 11px 14px; border-bottom: 1px solid #e4e7ec; color: #1b1f24; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: #fafbfc; }
+.tag { display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+.tag.long { background: #fdecea; color: #d93026; }
+.tag.short { background: #e7f6ed; color: #0f9d58; }
+.gain { color: #d93026; font-weight: 600; }
+.loss { color: #0f9d58; font-weight: 600; }
+.empty { padding: 40px; text-align: center; color: #9aa1ad; font-size: 14px; }
+.btn { padding: 8px 16px; border-radius: 6px; border: 1px solid #e4e7ec; background: #fff; cursor: pointer; font-size: 13px; }
+</style>
+</head>
+<body>
+<nav class="nav">
+  <span class="env-switch" id="env-switch">
+    <a class="env-tag" data-env="live" id="env-live-link" title="实盘引擎 (端口8787)">实盘</a>
+    <a class="env-tag" data-env="sim" id="env-sim-link" title="模拟盘引擎 (端口8788)">模拟盘</a>
+  </span>
+  <a class="home" href="/">← 主控制台</a>
+  <a href="/positions">持仓管理</a>
+  <a href="/trades" class="active">交易记录</a>
+  <a href="/pnl">我的盈亏</a>
+  <a href="/risk">风险控制</a>
+  <a href="/profile">个人中心</a>
+</nav>
+<div class="page-head">
+  <h1>交易记录</h1>
+  <div class="filters">
+    <select id="f-slot"><option value="">全部策略/槽位</option></select>
+    <select id="f-reason">
+      <option value="">全部原因</option>
+      <option value="manual">手动/QQ平仓</option>
+      <option value="stop">策略止损</option>
+      <option value="unknown">对账发现</option>
+    </select>
+    <input type="date" id="f-date" />
+    <button class="btn" id="btn-refresh">刷新</button>
+  </div>
+</div>
+<div class="stat-bar">
+  <div class="stat-item"><div class="label">总净盈亏</div><div class="value" id="st-total">—</div></div>
+  <div class="stat-item"><div class="label">已平仓笔数</div><div class="value" id="st-count">—</div></div>
+  <div class="stat-item"><div class="label">胜率</div><div class="value" id="st-wr">—</div></div>
+  <div class="stat-item"><div class="label">今日已实现（净）</div><div class="value" id="st-today">—</div></div>
+</div>
+<div class="card">
+  <div class="table-wrap">
+    <table id="trades-table">
+      <thead><tr>
+        <th>平仓时间</th><th>交易对</th><th>方向</th><th>数量</th>
+        <th>开仓价</th><th>平仓价</th><th>手续费</th><th>净盈亏</th><th>R倍数</th><th>持仓时长</th><th>原因</th><th>槽位</th>
+      </tr></thead>
+      <tbody id="trades-body"><tr><td colspan="12"><div class="empty">加载中…</div></td></tr></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const num = (v, d = 2) => Number(v ?? 0).toFixed(d);
+const signed = (v, d = 2) => { const n = Number(v || 0); return (n > 0 ? "+" : "") + n.toFixed(d); };
+const pnlClass = (v) => v > 0 ? "gain" : v < 0 ? "loss" : "";
+const fmtDur = (s) => { s = Number(s || 0); if (s < 60) return s + "秒"; if (s < 3600) return (s/60).toFixed(0) + "分"; if (s < 86400) return (s/3600).toFixed(1) + "时"; return (s/86400).toFixed(1) + "天"; };
+const fmtTime = (ts) => { if (!ts) return "—"; return new Date(Number(ts) * 1000).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }); };
+let allTrades = [], slotsSet = new Set(), stats = {};
+async function loadTrades() {
+  const r = await fetch("/api/trades?limit=500");
+  const d = await r.json();
+  allTrades = d.trades || [];
+  stats = d.stats || {};
+  const todayNet = Number(stats.today_net || 0);
+  $("st-today").textContent = signed(todayNet) + " USDT";
+  $("st-today").className = "value " + pnlClass(todayNet);
+  $("st-today").title = "账本净额：已扣手续费与资金费；估算单在净盈亏后以 * 标注";
+  allTrades.forEach(t => { if (t.slot) slotsSet.add(t.slot); });
+  if ($("f-slot").options.length === 1) [...slotsSet].sort().forEach(s => $("f-slot").add(new Option(s, s)));
+  render();
+}
+function render() {
+  const slot = $("f-slot").value, reason = $("f-reason").value, date = $("f-date").value;
+  let list = allTrades;
+  if (slot) list = list.filter(t => t.slot === slot);
+  if (reason) list = list.filter(t => t.reason === reason);
+  if (date) { const start = new Date(date + " 00:00:00").getTime() / 1000; list = list.filter(t => Number(t.closed_at || 0) >= start); }
+  const total = list.reduce((a, t) => a + Number(t.pnl_net || 0), 0);
+  const wins = list.filter(t => Number(t.pnl_net || 0) > 0).length;
+  $("st-total").textContent = signed(total) + " USDT";
+  $("st-total").className = "value " + pnlClass(total);
+  $("st-count").textContent = list.length + " 笔";
+  $("st-wr").textContent = list.length ? (wins / list.length * 100).toFixed(1) + "%" : "—";
+  const body = $("trades-body");
+  if (!list.length) { body.innerHTML = '<tr><td colspan="12"><div class="empty">暂无记录</div></td></tr>'; return; }
+  body.innerHTML = list.map(t => {
+    const side = String(t.side || "").toLowerCase(), cls = pnlClass(t.pnl_net);
+    const est = t.is_estimate ? "*" : "";
+    const netTitle = t.is_estimate
+      ? ' title="估算：交易所成交明细不可用，已按实际费率估算手续费"'
+      : (t.fill_source === "exchange" ? ' title="交易所实际成交明细：已扣手续费与资金费"' : "");
+    return `<tr>
+      <td>${fmtTime(t.closed_at)}</td>
+      <td><strong>${esc(t.symbol)}</strong></td>
+      <td><span class="tag ${side}">${side === "long" ? "多" : "空"}</span></td>
+      <td>${num(t.qty, 4)}</td>
+      <td>${num(t.entry, 4)}</td>
+      <td>${num(t.exit, 4)}</td>
+      <td>${num(t.fee, 2)}</td>
+      <td class="${cls}"${netTitle}>${signed(t.pnl_net)} USDT${est}</td>
+      <td>${t.r_multiple !== undefined ? signed(t.r_multiple, 2) + "R" : "—"}</td>
+      <td>${fmtDur(t.hold_sec)}</td>
+      <td>${esc(t.reason_label || t.reason || "—")}</td>
+      <td>${esc(t.slot || "—")}</td>
+    </tr>`;
+  }).join("");
+}
+["f-slot","f-reason","f-date"].forEach(id => $(id).addEventListener("change", render));
+$("btn-refresh").addEventListener("click", loadTrades);
+loadTrades();
+</script>
+<script>
+(function() {
+  var CUR = (window.location.port === "8788") ? "sim" : "live";
+  var OTHER_PORT = (CUR === "live") ? "8788" : "8787";
+  var host = window.location.hostname || "127.0.0.1";
+  var proto = window.location.protocol || "http:";
+  function setup(el, isCur) {
+    if (!el) return;
+    if (isCur) {
+      el.classList.add("env-tag-current");
+      el.removeAttribute("href");
+      el.setAttribute("title", "当前页面 · " + (CUR === "live" ? "实盘" : "模拟盘"));
+    } else {
+      var path = window.location.pathname || "/";
+      el.setAttribute("href", proto + "//" + host + ":" + OTHER_PORT + path);
+      el.classList.add("env-tag-other");
+    }
+  }
+  setup(document.getElementById("env-live-link"), CUR === "live");
+  setup(document.getElementById("env-sim-link"), CUR === "sim");
+  if (document.body) document.body.setAttribute("data-env", CUR);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[Unit]
+Description=Trade Agent (live env, 8787)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/opt/quant-agent
+Environment=TRADEAGENT_ENV_FILE=/etc/trade-agent/agent.env
+EnvironmentFile=/etc/trade-agent/agent.env
+ExecStart=/opt/quant-agent/.venv/bin/python -m tradeagent.run --config /etc/trade-agent/config-live.yaml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

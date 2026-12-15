@@ -1,0 +1,171 @@
+exchange:
+  id: weex
+  market_type: swap
+  symbol: BTC/USDT:USDT
+  sandbox: true
+  default_leverage: 10
+  default_leverage_sim: 10
+  api_key_env: EX_API_KEY
+  api_secret_env: EX_API_SECRET
+  passphrase_env: EX_PASSPHRASE
+  base_url: https://api-contract.weex.com
+  taker_fee_bps: 8.0
+  proxy: direct
+  dns_seed:
+    api-contract.weex.com:
+    - 52.85.132.108
+    - 52.85.132.125
+    api-spot.weex.com:
+    - 18.238.96.87
+    - 18.238.96.100
+    - 18.238.96.40
+    - 18.238.96.43
+    api-sim.weex.com:
+    - 52.85.132.24
+    - 52.85.132.57
+    - 52.85.132.88
+    - 52.85.132.43
+    ws-spot.weex.com:
+    - 18.155.173.118
+    - 18.155.173.78
+    - 18.155.173.99
+    ws-contract.weex.com:
+    - 18.238.96.114
+    - 18.238.96.74
+    - 18.238.96.116
+risk:
+  profit_notify_fee_multiple: 27.0
+  max_leverage: 10
+  sim_risk_bypass: false
+  max_risk_per_trade: 0.02
+  max_margin_pct: 0.25
+  max_daily_drawdown: 0.06
+  max_open_positions: 10
+  min_stop_pct: 0.004
+  max_stop_pct: 0.05
+  maintenance_margin_rate: 0.005
+  liq_buffer_pct: 0.002
+  protection_stop_pct: 0.02
+  signal_cooldown_sec: 1800
+  take_profit_roi:
+  - pct: 2.0
+    close: 1.0
+  daily_loss_limit: 0.0
+  trailing_stop_enabled: false
+  trailing_stop_pct: 0.01
+  trail_activate_pct: 0.008
+  fee_aware_exit_enabled: true
+  exit_min_net_profit_usdt: 2.0
+  exit_slippage_bps: 1.0
+  master_switch: true
+  auto_close_enabled: true
+runtime:
+  poll_interval_sec: 3
+  bar_timeframe: 1m
+  bar_limit: 200
+  heartbeat_file: /opt/quant-agent/data/sim/heartbeat
+  state_file: /opt/quant-agent/data/sim/state.json
+  dry_run: false
+  log_level: INFO
+  strategy_enabled: true
+  log_file: /opt/quant-agent/data/sim/tradeagent.log
+  log_max_mb: 8
+  log_backups: 5
+  trade_log: /opt/quant-agent/data/sim/trades.log
+  trade_jsonl: /opt/quant-agent/data/sim/trades.jsonl
+api:
+  host: 0.0.0.0
+  port: 8788
+  token_env: AGENT_API_TOKEN
+portfolio:
+  default_slot_risk: 0.01
+  max_total_risk: 0.04
+  max_gross_margin_pct: 0.6
+  max_slots: 4
+slots:
+- id: trend-btc
+  symbol: BTC/USDT:USDT
+  enabled: true
+  risk_pct: 0.014165
+  strategy:
+    name: squeeze_break
+    timeframe: 15m
+    stop_pct: 0.018
+    params:
+      period: 20
+      multiplier: 2.0
+      squeeze_pct: 30
+  tp_roi:
+  - pct: 2.0
+    close: 1.0
+- id: revert-eth
+  symbol: ETH/USDT:USDT
+  enabled: true
+  risk_pct: 0.012995
+  strategy:
+    name: ldy_pullback_limit
+    timeframe: 1h
+    stop_pct: 0.025
+    params:
+      fast: 20
+      slow: 60
+      pull: 0.004
+      max_depth: 0.02
+  tp_roi:
+  - pct: 2.0
+    close: 1.0
+- id: break-sol
+  symbol: SOL/USDT:USDT
+  enabled: true
+  risk_pct: 0.01284
+  strategy:
+    name: momentum_break
+    timeframe: 15m
+    stop_pct: 0.018
+    params:
+      lookback: 30
+      threshold: 0.005
+  tp_roi:
+  - pct: 2.0
+    close: 1.0
+- id: am-monitor
+  symbol: BTC/USDT:USDT
+  enabled: false
+  risk_pct: 0.01
+  strategy:
+    name: am_factor
+    timeframe: 1h
+    stop_pct: 0.02
+    params:
+      entry_thr: 0.3
+      stop_pct: 0.02
+      am_url: http://127.0.0.1:8765
+      am_source: ashare
+      am_symbol: ""
+      am_timeframe: 1h
+ui:
+  operator: Skychy
+  level: 普通用户
+  avatar: ''
+  fx_usdt_cny: 7.13
+  show_raw_balance: true
+ai:
+  enabled: false
+  provider: deepseek
+  base_url: ''
+  model: ''
+  api_key_env: AI_API_KEY
+  timeout_sec: 30
+  max_tokens: 1200
+  temperature: 0.2
+qq:
+  enabled: false
+  app_id: ''
+  app_secret_env: QQ_APP_SECRET
+  admin_openids: ''
+  push_targets: ''
+  push_alerts: true
+  push_gate_news: true
+  news_interval_sec: 300
+  agent_url: http://127.0.0.1:8788
+  token_env: AGENT_API_TOKEN

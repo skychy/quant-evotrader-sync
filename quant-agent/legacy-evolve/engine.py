@@ -1,0 +1,1710 @@
+# -*- coding: utf-8 -*-
+"""进化引擎：代际循环（初始化 -> 回测评分 -> 淘汰 -> 变异/交叉/LLM 建议 -> 下一代）。
+
+运行模式门控：
+  learning  只做历史回测与进化，不产生任何订单请求。
+  paper     在 learning 基础上，每代把冠军放到验证段做纸面推演并记账（仍不下单）。
+  live      需要双重批准（配置 live_enabled + 接口确认词 LIVE + live.order_enabled）。
+            按冠军策略在最新信号上通过控制台 broker 真实下单（未批准时拒绝运行）。
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import logging
+import os
+import random
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from . import backtest as BT
+from . import broker as BR
+from . import config as C
+from . import gene as G
+from . import insights as I
+from . import market as M
+from . import operators as OP
+from . import store
+from .advisor import StrategyAdvisor
+from .assist import AssistService
+from .console import ConsoleClient
+from .llm import LLMClient, LLMError, LLMRouter
+
+log = logging.getLogger("tradeagent.evolve.engine")
+
+LIVE_CONFIRM_WORD = "LIVE"
+PAPER_CONFIRM_WORD = "PAPER"
+
+
+class ModeError(RuntimeError):
+    pass
+
+
+class EvolutionEngine:
+    def __init__(self, workdir: str | Path, cfg: C.EvolveCfg | None = None,
+                 *, llm_client=None, notifier=None, data_loader=None,
+                 console_client=None, assist_service=None):
+        self.workdir = Path(workdir)
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        C.load_env_file(self.workdir / ".env")
+        self.cfg = cfg or C.load_config(self.workdir)
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.phase = "idle"           # idle | running | stopping | stopped
+        self.last_error = ""
+        self.generation = 0
+        self.current_generation = 0
+        self._target_generations = 0
+        self.population: list[dict] = []
+        self.scored: list[dict] = []
+        self.champion: dict | None = None
+        self.best_fitness: float | None = None
+        self.history: list[dict] = []
+        self._last_record_sig = ""
+        self.rng = random.Random(int(self.cfg.evolution.seed))
+        # E5：运行标识（workdir + seed + 启动时间戳派生），用于血统追溯
+        self._run_id = hashlib.sha1(
+            f"{Path(self.workdir).resolve()}|{int(self.cfg.evolution.seed)}|{int(time.time())}"
+            .encode("utf-8")).hexdigest()[:16]
+        self._event_lock = threading.Lock()
+        self._events: deque[dict] = deque(maxlen=1000)
+        self._event_seq = 0
+        self._interrupted = False
+        self._segments_train: list[list[dict]] = []
+        self._segments_valid: list[list[dict]] = []
+        # E7：测试段只在最终报告打开一次（不参与每代评估/冠军选择）
+        self._segments_test: list[list[dict]] = []
+        self._test_evaluated = False
+        self._test_result: dict | None = None
+        # E6：walk-forward 结果，只在最终报告算一次（不进每代/冠军选择）
+        self._walk_forward_result: dict | None = None
+        self._data_loaded = False
+        self._data_loader = data_loader or M.load_bars
+        # E4：累计评估基因次数（纯披露，不影响冠军选择）
+        self._eval_count = 0
+
+        self._notifier = notifier
+        self._llm_client = llm_client
+        self._advisor: StrategyAdvisor | None = None
+        self._llm_build()
+
+        self._console_client = console_client
+        if self._console_client is None:
+            try:
+                self._console_client = ConsoleClient(
+                    self.cfg.console.base_url,
+                    os.environ.get(self.cfg.console.token_env, "").strip(),
+                    timeout_sec=self.cfg.console.timeout_sec,
+                    cache_sec=self.cfg.console.cache_sec)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("控制台聚合未初始化：%s", exc)
+        self._assist = assist_service or AssistService(
+            lambda: self.cfg, self.assist_context)
+
+        # 下单适配层（直接对接控制台 broker，不做域名切换）
+        self._broker = self._build_broker()
+
+        self._restore()
+
+    # ---------- LLM ----------
+    def _llm_build(self) -> None:
+        if self._llm_client is None and self.cfg.llm.enabled:
+            providers: list[tuple[str, LLMClient]] = []
+            primary = self.cfg.llm.primary_provider()
+            if primary.base_url and primary.model:
+                key = os.environ.get(primary.api_key_env, "").strip()
+                try:
+                    providers.append((primary.name, LLMClient(
+                        primary.base_url, primary.model, api_key=key,
+                        timeout_sec=primary.timeout_sec)))
+                except LLMError as exc:
+                    self.last_error = str(exc)
+            fb = self.cfg.llm.fallback
+            if fb is not None and fb.enabled and fb.base_url and fb.model:
+                key = os.environ.get(fb.api_key_env, "").strip()
+                try:
+                    providers.append((fb.name or "fallback", LLMClient(
+                        fb.base_url, fb.model, api_key=key,
+                        timeout_sec=fb.timeout_sec)))
+                except LLMError as exc:
+                    log.warning("fallback provider 初始化失败：%s", exc)
+            if providers:
+                try:
+                    self._llm_client = LLMRouter(providers)
+                except LLMError as exc:
+                    self.last_error = str(exc)
+        if self._llm_client is not None:
+            self._advisor = StrategyAdvisor(
+                self._llm_client,
+                generate_per_round=self.cfg.llm.generate_per_round,
+                max_tokens=self.cfg.llm.max_tokens,
+                temperature=self.cfg.llm.temperature)
+        else:
+            self._advisor = None
+
+    def _latest_provider(self) -> str:
+        return str(getattr(self._llm_client, "last_provider", "") or "")
+
+    def _dataset_fingerprint(self) -> str:
+        """E5：当前数据集指纹（symbols + interval + bars + 首尾时间 + 数据哈希）。
+
+        使用 _segments_train/valid 已加载的行情计算；未加载时返回空串（不编造）。
+        E7：test 段仅在最终报告打开时计入指纹（见 evaluate_test_once）。
+        """
+        segs = list(self._segments_train) + list(self._segments_valid)
+        if not segs:
+            return ""
+        bars = segs[0]
+        if not bars:
+            return ""
+        # 数据哈希：全部已加载段的 OHLC 时间戳+收盘价序列，稳定且不泄露无关字段
+        h = hashlib.sha1()
+        for seg in segs:
+            for b in seg:
+                h.update(f"{b.get('t')}|{b.get('o')}|{b.get('c')}".encode("utf-8"))
+        return I.dataset_fingerprint(
+            symbols=list(self.cfg.data.symbols),
+            interval=self.cfg.data.interval,
+            bars=int(self.cfg.data.bars),
+            first_t=bars[0].get("t"),
+            last_t=bars[-1].get("t"),
+            data_hash=h.hexdigest(),
+            source=self.cfg.data.source)
+
+
+    def _llm_provider_label(self) -> str:
+        """事件展示用：成功时是实际 provider；全部失败时列出尝试过的名称。"""
+        latest = self._latest_provider()
+        if latest:
+            return latest
+        attempts = getattr(self._llm_client, "last_attempts", None)
+        if attempts:
+            return "/".join(str(x) for x in attempts) + "(失败)"
+        return "none"
+
+    # ---------- 事件（页面实时进度；不落盘、不含密钥/prompt） ----------
+    def _emit(self, kind: str, **fields) -> dict:
+        with self._event_lock:
+            self._event_seq += 1
+            event = {"seq": self._event_seq, "ts": int(time.time()),
+                     "type": kind, **fields}
+            self._events.append(event)
+        return event
+
+    def events_since(self, since_seq: int = 0, limit: int = 200) -> dict:
+        try:
+            since = max(0, int(since_seq or 0))
+        except (TypeError, ValueError):
+            since = 0
+        try:
+            limit = max(1, min(500, int(limit or 200)))
+        except (TypeError, ValueError):
+            limit = 200
+        with self._event_lock:
+            items = [e for e in self._events if int(e.get("seq", 0)) > since]
+            latest = self._event_seq
+        if len(items) > limit:
+            items = items[-limit:]
+        return {"ok": True, "events": items, "latest_seq": latest,
+                "since_seq": since}
+
+    # ---------- 持久化恢复 ----------
+    def _restore(self) -> None:
+        state = store.load_state(self.workdir)
+        if not state:
+            return
+        self.generation = int(state.get("generation") or 0)
+        self.best_fitness = state.get("best_fitness")
+        # E4：恢复累计评估计数（旧状态无该键时保持 0，不报错）
+        ev = state.get("eval_count")
+        if isinstance(ev, (int, float)) and float(ev) >= 0:
+            self._eval_count = int(ev)
+        if isinstance(state.get("champion"), dict):
+            self.champion = state["champion"]
+        pop = state.get("population")
+        if isinstance(pop, list):
+            genes: list[dict] = []
+            for raw in pop:
+                try:
+                    g, _ = G.normalize(raw)
+                    genes.append(g)
+                except G.GeneError:
+                    continue
+            self.population = genes
+        self.history = store.load_results(self.workdir, limit=200)
+        # 最近一条已记录世代的种群签名：用于恢复“已记录、未繁殖”的停止窗口。
+        for rec in reversed(self.history):
+            sig = rec.get("population_sig") if isinstance(rec, dict) else ""
+            if sig:
+                self._last_record_sig = str(sig)
+                break
+
+    def _save(self) -> None:
+        store.save_state(self.workdir, {
+            "mode": self.cfg.mode,
+            "phase": self.phase,
+            "generation": self.generation,
+            "best_fitness": self.best_fitness,
+            "champion": self.champion,
+            "population": self.population,
+            "last_error": self.last_error,
+            "eval_count": self._eval_count,
+        })
+
+    # ---------- 数据 ----------
+    def ensure_data(self, *, force: bool = False) -> None:
+        """加载/刷新所有标的行情并切分 train / valid / test 三段。
+
+        E7：三段切分。valid 段只做晋级门槛（gate），test 段只在最终报告打开
+        一次（见 evaluate_test_once）；每代评估只跑 train 与 valid。
+        """
+        if self._data_loaded and not force:
+            return
+        cache_dir = Path(self.cfg.data.cache_dir) if self.cfg.data.cache_dir \
+            else self.workdir / "klines"
+        train: list[list[dict]] = []
+        valid: list[list[dict]] = []
+        test: list[list[dict]] = []
+        errors: list[str] = []
+        ev = self.cfg.evolution
+        valid_frac = float(getattr(ev, "valid_frac", 0.15))
+        test_frac = float(getattr(ev, "test_frac", 0.15))
+        for sym in self.cfg.data.symbols:
+            try:
+                bars = self._data_loader(
+                    cache_dir, sym, self.cfg.data.interval, self.cfg.data.bars,
+                    source=self.cfg.data.source,
+                    freshness_sec=self.cfg.data.freshness_sec,
+                    base_url=self.cfg.data.binance_base,
+                    weex_base=self.cfg.data.weex_base,
+                    weex_seed_ips=self.cfg.data.weex_seed_ips,
+                    console_data_dir=self.cfg.data.console_data_dir)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{sym}: {exc}")
+                continue
+            if len(bars) < 200:
+                errors.append(f"{sym}: 数据过短({len(bars)})")
+                continue
+            # E7：三段切分。valid 占 valid_frac，test 取剩余 (1-train-valid)，
+            # 与 test_frac 默认值一致；test_frac 仅用于展示/校验。
+            tr, va, te = M.split_train_valid_test(bars, ev.train_frac, valid_frac)
+            train.append(tr)
+            valid.append(va)
+            test.append(te)
+        if not train:
+            raise M.MarketError("所有标的行情均不可用：" + "；".join(errors) or "未知原因")
+        self._segments_train = train
+        self._segments_valid = valid
+        self._segments_test = test
+        self._test_evaluated = False
+        self._test_result = None
+        self._data_loaded = True
+        self._emit("data_loaded", source=self.cfg.data.source,
+                   symbols=list(self.cfg.data.symbols),
+                   interval=self.cfg.data.interval,
+                   bars=int(self.cfg.data.bars),
+                   train_frac=float(ev.train_frac),
+                   valid_frac=valid_frac,
+                   test_frac=test_frac,
+                   train_bars=len(train[0]) if train else 0,
+                   valid_bars=len(valid[0]) if valid else 0,
+                   test_bars=len(test[0]) if test else 0,
+                   usable=len(train), errors=errors[:5])
+        if errors:
+            log.warning("部分标的不可用：%s", "；".join(errors))
+
+    # ---------- 评分 ----------
+    def _bt_cfg(self) -> BT.BacktestCfg:
+        return BT.BacktestCfg(fee_bps=self.cfg.data.fee_bps,
+                              slippage_bps=self.cfg.data.slippage_bps,
+                              initial_equity=self.cfg.data.initial_equity)
+
+    def _fit_cfg(self) -> BT.FitnessCfg:
+        e = self.cfg.evolution
+        return BT.FitnessCfg(min_trades=e.min_trades, dd_penalty=e.dd_penalty,
+                             win_weight=e.win_weight)
+
+    def score_gene(self, gene: dict) -> dict:
+        """在训练段回测得到 fitness，验证段结果只作展示（防止样本内自嗨）。
+
+        E7：验证段只做「晋级门槛」（gate），不参与 fitness 排序、不改冠军选择。
+        valid_passed / valid_reason 为纯披露标记：冠军仍由 train fitness 决定；
+        若某候选 valid 未过门槛，仅标记不能成为冠军（不用于排序）。
+        """
+        self.ensure_data()
+        bt_cfg = self._bt_cfg()
+        train_results = [BT.run_segment(gene, seg, bt_cfg) for seg in self._segments_train]
+        train_m = BT.summarize(train_results)
+        fit = BT.fitness(train_m, self._fit_cfg())
+        valid_m: dict = {}
+        valid_fit: float | None = None
+        if self._segments_valid:
+            valid_results = [BT.run_segment(gene, seg, bt_cfg) for seg in self._segments_valid]
+            valid_m = BT.summarize(valid_results)
+            valid_fit = BT.fitness(valid_m, self._fit_cfg())
+        # E7：valid 晋级门槛判定（gate）。只在冠军选择时检查，不影响 train fitness。
+        gate = self._valid_gate(valid_m, train_m, valid_fit)
+        # E4：成功评估后累计 +1（纯披露，不影响选择）
+        self._eval_count += 1
+        return {"gene": gene, "fitness": fit, "metrics": train_m,
+                "valid": {"fitness": valid_fit, "metrics": valid_m},
+                "valid_passed": gate["passed"],
+                "valid_reason": gate["reason"]}
+
+    def _valid_gate(self, valid_m: dict, train_m: dict,
+                    valid_fit: float | None) -> dict:
+        """E7：valid 晋级门槛判定（只作 gate，不进 fitness 排序）。
+
+        门槛：valid_trades >= valid_min_trades、valid_fitness > 0、
+              valid_return >= train_return - valid_return_tolerance。
+        valid_min_trades 默认 0 = 跟随 min_trades。
+        返回 {"passed": bool, "reason": str}。
+        """
+        ev = self.cfg.evolution
+        min_trades = int(getattr(ev, "valid_min_trades", 0) or ev.min_trades)
+        tol = float(getattr(ev, "valid_return_tolerance", 0.05))
+        if not valid_m:
+            return {"passed": False, "reason": "无验证段数据"}
+        valid_trades = int(valid_m.get("trades") or 0)
+        if valid_trades < min_trades:
+            return {"passed": False,
+                    "reason": f"验证段交易 {valid_trades} 笔 < 门槛 {min_trades} 笔"}
+        if valid_fit is None or not (float(valid_fit) > 0):
+            return {"passed": False,
+                    "reason": f"验证段 fitness {valid_fit} <= 0"}
+        v_ret = valid_m.get("avg_return_pct")
+        t_ret = train_m.get("avg_return_pct")
+        if isinstance(v_ret, (int, float)) and isinstance(t_ret, (int, float)):
+            if float(v_ret) < float(t_ret) - tol:
+                return {"passed": False,
+                        "reason": (f"验证段收益 {v_ret}% 低于训练段收益 "
+                                   f"{t_ret}% - 容差 {tol}%")}
+        return {"passed": True, "reason": "通过"}
+
+    def score_population(self, *, emit: bool = True) -> list[dict]:
+        scored = []
+        total = len(self.population)
+        gen = self.generation + 1
+        for index, gene in enumerate(self.population, 1):
+            # 每个候选回测前检查停止：最多跑完当前这一个原子小步。
+            if self._stop.is_set():
+                self._interrupted = True
+                break
+            item = self.score_gene(gene)
+            scored.append(item)
+            metrics = item["metrics"]
+            if emit:
+                self._emit(
+                    "candidate", generation=gen, index=index, total=total,
+                    name=gene.get("name", ""),
+                    origin=gene.get("meta", {}).get("origin", ""),
+                    fitness=item["fitness"],
+                    avg_return_pct=metrics.get("avg_return_pct"),
+                    win_rate_pct=metrics.get("win_rate_pct"),
+                    max_dd_pct=metrics.get("max_dd_pct"),
+                    trades=metrics.get("trades"))
+            log.info("回测 %s fitness=%s ret=%s%% wr=%s%% trades=%s",
+                     gene.get("name"), item["fitness"],
+                     metrics.get("avg_return_pct"),
+                     metrics.get("win_rate_pct"),
+                     metrics.get("trades"))
+        scored.sort(key=lambda x: x["fitness"], reverse=True)
+        return scored
+
+    def evaluate_test_once(self, gene: dict) -> dict | None:
+        """E7：test 段只在最终报告打开一次。
+
+        不参与每代评估与冠军选择。首次调用对指定基因在测试段回测，结果缓存；
+        后续调用直接返回缓存（同一 run 内 test 只开一次）。返回 dict 含
+        metrics / fitness / gene_name；无测试段或未加载数据时返回 None。
+        """
+        if self._test_evaluated:
+            return self._test_result
+        if not self._segments_test:
+            return None
+        bt_cfg = self._bt_cfg()
+        try:
+            test_results = [BT.run_segment(gene, seg, bt_cfg)
+                            for seg in self._segments_test]
+            test_m = BT.summarize(test_results)
+            test_fit = BT.fitness(test_m, self._fit_cfg())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("E7 测试段评估失败：%s", exc)
+            self._test_result = {"metrics": {}, "fitness": None,
+                                 "gene_name": (gene or {}).get("name", ""),
+                                 "error": str(exc)[:200]}
+            self._test_evaluated = True
+            return self._test_result
+        self._test_result = {
+            "metrics": test_m,
+            "fitness": test_fit,
+            "gene_name": (gene or {}).get("name", ""),
+        }
+        self._test_evaluated = True
+        self._emit("test_evaluated", gene=(gene or {}).get("name", ""),
+                   fitness=test_fit,
+                   avg_return_pct=test_m.get("avg_return_pct"),
+                   trades=test_m.get("trades"))
+        return self._test_result
+
+    def walk_forward(self, gene: dict, folds: int = 3) -> dict:
+        """E6：多折 walk-forward（展示用，不进冠军选择）。
+
+        对给定基因做 ``folds`` 折 walk-forward：每折用该折起点之前的历史训练、
+        紧邻之后验证，最后统一在尾段测试。返回各折 train/valid/test 指标与
+        稳定性统计；仅用于展示策略在不同阶段的表现。
+        """
+        self.ensure_data()
+        folds = max(2, min(int(folds), 8))
+        per_fold: list[dict] = []
+        bt_cfg = self._bt_cfg()
+        for seg in self._segments_train:
+            folds_data = M.walk_forward_folds(seg, folds)
+            for fd in folds_data:
+                tr, va, te = fd["train"], fd["valid"], fd["test"]
+                r_tr = BT.summarize([BT.run_segment(gene, tr, bt_cfg)]) if tr else {}
+                r_va = BT.summarize([BT.run_segment(gene, va, bt_cfg)]) if va else {}
+                r_te = BT.summarize([BT.run_segment(gene, te, bt_cfg)]) if te else {}
+                per_fold.append({
+                    "fold": fd["fold"],
+                    "train": {"fitness": BT.fitness(r_tr, self._fit_cfg()) if r_tr else None,
+                              "avg_return_pct": r_tr.get("avg_return_pct"),
+                              "trades": r_tr.get("trades")},
+                    "valid": {"fitness": BT.fitness(r_va, self._fit_cfg()) if r_va else None,
+                              "avg_return_pct": r_va.get("avg_return_pct"),
+                              "trades": r_va.get("trades")},
+                    "test": {"fitness": BT.fitness(r_te, self._fit_cfg()) if r_te else None,
+                             "avg_return_pct": r_te.get("avg_return_pct"),
+                             "trades": r_te.get("trades")},
+                })
+        # 稳定性：各折 train/valid fitness 的极差与均值
+        def _stats(items):
+            vals = [x.get("fitness") for x in items
+                    if isinstance(x.get("fitness"), (int, float))]
+            if not vals:
+                return {"mean": None, "spread": None, "min": None, "max": None}
+            return {"mean": round(sum(vals) / len(vals), 3),
+                    "spread": round(max(vals) - min(vals), 3),
+                    "min": round(min(vals), 3), "max": round(max(vals), 3)}
+        train_fits = [x["train"] for x in per_fold]
+        valid_fits = [x["valid"] for x in per_fold]
+        return {
+            "gene": (gene or {}).get("name", ""),
+            "folds": folds,
+            "per_fold": per_fold,
+            "train_stability": _stats(train_fits),
+            "valid_stability": _stats(valid_fits),
+            "note": "多折 walk-forward 展示：每折只用该折之前数据训练、之后验证。",
+        }
+
+    # ---------- 种群 ----------
+    def _init_population(self) -> None:
+        pop: list[dict] = []
+        seen: set[str] = set()
+        for raw in G.SEED_GENES:
+            g, _ = G.normalize(raw)
+            fp = G.fingerprint(g)
+            if fp not in seen:
+                seen.add(fp)
+                pop.append(g)
+        while len(pop) < self.cfg.evolution.population_size:
+            g = OP.random_gene(self.rng)
+            fp = G.fingerprint(g)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            pop.append(g)
+        self.population = pop[:self.cfg.evolution.population_size]
+
+    def _breed(self, scored: list[dict]) -> list[dict]:
+        """精英保留 + 锦标赛选择 + 交叉/变异 + LLM 建议（可失败回退）。"""
+        if self._stop.is_set():
+            return self.population
+        ev = self.cfg.evolution
+        size = max(2, int(ev.population_size))
+        elite = self.population_of(scored)[:max(1, min(int(ev.elite), size - 1))]
+        next_pop: list[dict] = [copy.deepcopy(g) for g in elite]
+        seen = {G.fingerprint(g) for g in next_pop}
+
+        llm_quota = 0
+        llm_candidates: list[dict] = []
+        if self._advisor is not None and self.cfg.llm.enabled:
+            llm_quota = max(0, min(int(self.cfg.llm.generate_per_round),
+                                   int(size * max(0.0, ev.llm_rate))))
+            if llm_quota:
+                try:
+                    llm_candidates = self._advisor.propose_mutations(
+                        [x for x in scored[:3]], llm_quota)
+                    self._emit(
+                        "llm", generation=self.generation + 1,
+                        provider=self._llm_provider_label(),
+                        ok=bool(llm_candidates), candidates=len(llm_candidates),
+                        error=(self._advisor.last_error if self._advisor else "")[:200])
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("LLM 顾问异常（回退随机算子）：%s", exc)
+                    self._emit("llm", generation=self.generation + 1,
+                               provider=self._llm_provider_label(),
+                               ok=False, candidates=0, error=str(exc)[:200])
+                    llm_candidates = []
+
+        # LLM 调用后检查停止：不再做随机变异/交叉，直接结束本轮。
+        if self._stop.is_set():
+            return self.population
+
+        pool = self.population_of(scored)
+        for cand in llm_candidates:
+            if len(next_pop) >= size:
+                break
+            fp = G.fingerprint(cand)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            next_pop.append(cand)
+
+        guard = 0
+        while len(next_pop) < size and guard < size * 40:
+            guard += 1
+            r = self.rng.random()
+            child: dict
+            if r < ev.mutation_rate or len(pool) < 2:
+                parent = OP.tournament(self.population, scored, self.rng)
+                child = OP.mutate(parent, self.rng)
+            else:
+                a = OP.tournament(self.population, scored, self.rng)
+                b = OP.tournament(self.population, scored, self.rng)
+                child = OP.crossover(a, b, self.rng)
+            fp = G.fingerprint(child)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            next_pop.append(child)
+        return next_pop[:size]
+
+    @staticmethod
+    def population_of(scored: list[dict]) -> list[dict]:
+        return [item["gene"] for item in scored]
+
+    # ---------- 单代推进 ----------
+    def _notify(self, text: str) -> None:
+        if self._notifier is None:
+            return
+        try:
+            self._notifier.send(text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("通知发送异常：%s", exc)
+
+    def _record_generation(self, scored: list[dict],
+                           born: list[dict] | None = None) -> dict:
+        top = scored[0] if scored else None
+        # 逐代差异证据：种群指纹 + 本代新个体最佳者。即使冠军被精英保留
+        # 原样延续，这两项仍随本代繁殖结果变化，决策卡不会重复上一代。
+        population_sig = I.population_signature(scored)
+        best_fresh = I.best_new(born if born is not None else scored, top)
+        prev_top = ""
+        if self.history:
+            prev_top = str((self.history[-1].get("champion") or {})
+                           .get("name") or "")
+        champion_changed = None
+        if top is not None and prev_top:
+            champion_changed = top["gene"]["name"] != prev_top
+        # E5：血统展开所需的名字→基因索引（仅当前种群，父代不在其中时留空指纹）
+        gene_map = I.lineage_map(self.population or [])
+        dataset_fp = self._dataset_fingerprint()
+        # E9：种群多样性统计（轻量两两距离，纯展示/记录，不进冠军选择）
+        population_diversity = G.population_diversity(self.population or [])
+        record = {
+            "ts": int(time.time()),
+            "generation": self.generation,
+            "mode": self.cfg.mode,
+            "llm_provider": self._latest_provider(),
+            "population_size": len(scored),
+            "population_sig": population_sig,
+            "best_new": best_fresh,
+            "champion_changed": champion_changed,
+            "dataset_fingerprint": dataset_fp,
+            # E9：种群多样性（唯一形状率 / 平均两两距离 / 最近最远）
+            "population_diversity": population_diversity,
+            "seed": int(self.cfg.evolution.seed),
+            "code_version": I.EVOLVE_CODE_VERSION,
+            "run_id": self._run_id,
+            "champion": {
+                "name": top["gene"]["name"] if top else "",
+                "gene": top["gene"] if top else None,
+                "fitness": top["fitness"] if top else None,
+                "metrics": top["metrics"] if top else None,
+                "valid": top.get("valid") if top else None,
+                "valid_passed": bool(top.get("valid_passed", True)) if top else None,
+                "valid_reason": top.get("valid_reason", "") if top else "",
+            },
+            "individuals": [{
+                "name": x["gene"]["name"],
+                "origin": x["gene"]["meta"].get("origin", ""),
+                "fitness": x["fitness"],
+                "avg_return_pct": x["metrics"]["avg_return_pct"],
+                "win_rate_pct": x["metrics"]["win_rate_pct"],
+                "max_dd_pct": x["metrics"]["max_dd_pct"],
+                "trades": x["metrics"]["trades"],
+                "valid_fitness": (x.get("valid") or {}).get("fitness"),
+                # E7：valid 晋级门槛标记（纯披露，不影响 train fitness 排序）
+                "valid_passed": bool(x.get("valid_passed", True)),
+                "valid_reason": x.get("valid_reason", ""),
+                "parents": [{"name": p,
+                             "fingerprint": I._fingerprint_safe(gene_map.get(p))}
+                            for p in x["gene"]["meta"].get("parents") or []
+                            if isinstance(p, (str, int))],
+            } for x in scored[:20]],
+        }
+        store.append_result(self.workdir, record)
+        self.history = (self.history + [record])[-200:]
+        self._last_record_sig = population_sig
+        if top is not None and self.cfg.experience.auto_record:
+            try:
+                cap = int(self.cfg.experience.max_cards)
+                provider = self._latest_provider()
+                # E8：对冠军跑成本翻倍影子回测（纯展示，不进 fitness）。
+                cost_stress = None
+                try:
+                    bt_cfg = self._bt_cfg()
+                    stressed = BT.shadow_cost_backtest(
+                        top["gene"], self._segments_train, bt_cfg,
+                        fee_mult=2.0, slip_mult=2.0)
+                    cost_stress = I.cost_stress_view(
+                        top.get("metrics"), stressed,
+                        fee_mult=2.0, slip_mult=2.0)
+                except Exception as exc:  # noqa: BLE001 - 展示失败不影响落盘
+                    log.warning("E8 成本压力展示失败：%s", exc)
+                decision = I.build_decision(
+                    generation=self.generation, top=top, data_cfg=self.cfg.data,
+                    mode=self.cfg.mode, llm_provider=provider,
+                    population_sig=population_sig, best_new=best_fresh,
+                    champion_changed=champion_changed,
+                    dataset_fingerprint=dataset_fp,
+                    seed=int(self.cfg.evolution.seed),
+                    code_version=I.EVOLVE_CODE_VERSION,
+                    run_id=self._run_id,
+                    gene_map=gene_map,
+                    evaluated_count=self._eval_count,
+                    cost_stress=cost_stress,
+                    test_result=self._test_result,
+                    valid_gate={"passed": bool(top.get("valid_passed", True)),
+                                "reason": top.get("valid_reason", "")},
+                    walk_forward=self._walk_forward_result,
+                    population_diversity=population_diversity)
+                store.append_decision(self.workdir, decision, max_records=cap)
+                experience = I.build_experience(
+                    generation=self.generation, top=top, data_cfg=self.cfg.data)
+                store.append_experience(self.workdir, experience, max_records=cap)
+                self._emit("decision", generation=self.generation,
+                           id=decision["id"], champion=decision["champion"],
+                           fitness=decision.get("fitness"),
+                           provider=provider)
+                self._emit("experience", generation=self.generation,
+                           id=experience["id"], title=experience["title"],
+                           tags=experience.get("tags") or [])
+            except Exception as exc:  # noqa: BLE001 - 卡片失败不影响进化/落盘
+                log.warning("决策卡/经验卡写入失败：%s", exc)
+        return record
+
+    def _write_final_report(self, top: dict | None = None) -> None:
+        """E7/E6：最终结论展示——在 test/walk_forward 算完后补写一张最终决策卡。
+
+        代际循环内写的决策卡不含 test/walk_forward（它们在循环后才算）。这里在
+        _run 末尾（最终报告）用已算好的 test_result + walk_forward 补写一张
+        final_report 卡片，供前端展示。失败只记 warning，不影响主流程。
+        """
+        if top is None:
+            if not self.scored:
+                return
+            top = self.scored[0]
+        if not isinstance(top, dict) or not top.get("gene"):
+            return
+        try:
+            cap = int(self.cfg.experience.max_cards)
+            provider = self._latest_provider()
+            gene_map = I.lineage_map(self.population or [])
+            dataset_fp = self._dataset_fingerprint()
+            population_sig = I.population_signature(self.scored)
+            best_fresh = I.best_new(self.scored, top)
+            decision = I.build_decision(
+                generation=self.generation, top=top, data_cfg=self.cfg.data,
+                mode=self.cfg.mode, llm_provider=provider,
+                population_sig=population_sig, best_new=best_fresh,
+                dataset_fingerprint=dataset_fp,
+                seed=int(self.cfg.evolution.seed),
+                code_version=I.EVOLVE_CODE_VERSION,
+                run_id=self._run_id,
+                gene_map=gene_map,
+                evaluated_count=self._eval_count,
+                test_result=self._test_result,
+                valid_gate={"passed": bool(top.get("valid_passed", True)),
+                            "reason": top.get("valid_reason", "")},
+                walk_forward=self._walk_forward_result,
+                population_diversity=G.population_diversity(self.population or []))
+            decision["is_final_report"] = True
+            store.append_decision(self.workdir, decision, max_records=cap)
+            self._emit("decision", generation=self.generation,
+                       id=decision["id"], champion=decision["champion"],
+                       fitness=decision.get("fitness"),
+                       provider=provider, final_report=True)
+            log.info("最终报告卡片已写入：第 %d 代冠军 %s（含 test+walk_forward）",
+                     self.generation, decision.get("champion"))
+        except Exception as exc:  # noqa: BLE001 - 展示失败不影响主流程
+            log.warning("最终报告卡片写入失败：%s", exc)
+
+    # ---------- 下单适配层 ----------
+    def _console_exchange_cfg(self):
+        """读控制台主配置的 exchange 段，交给控制台自己的 build_broker。
+
+        不做任何域名/环境切换：sandbox=true 时控制台 broker 自动走 api-sim，
+        sandbox=false 走 api-contract，同一把 Key。evolve 只读不改。
+        """
+        if not self.cfg.live.order_enabled:
+            return None
+        try:
+            from .notify import _find_main_config
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            main_path, _ = _find_main_config(
+                self.workdir, getattr(self.cfg.notify, "main_config", ""), "")
+            if main_path is None:
+                log.warning("evolve 下单：未找到控制台主配置，真实下单降级关闭")
+                return None
+            from ..config import load as load_main_cfg
+            main = load_main_cfg(main_path)
+            exchange = getattr(main, "exchange", None)
+            if exchange is None:
+                return None
+            # evolve 自己的交易对/杠杆覆盖到副本上，不污染主配置对象
+            import dataclasses
+            return dataclasses.replace(
+                exchange, symbol=str(self.cfg.live.symbol or exchange.symbol),
+                leverage=int(self.cfg.live.leverage or exchange.default_leverage))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("evolve 下单：读取控制台 exchange 配置失败（降级不下单）：%s", exc)
+            return None
+
+    def _build_broker(self):
+        """构建下单适配层（默认关闭；order_enabled=false 时绝不连交易所）。"""
+        lv = self.cfg.live
+        risk = BR.RiskGuard(
+            max_notional_pct=float(lv.max_notional_pct),
+            max_positions=int(lv.max_positions),
+            max_daily_loss_pct=float(lv.max_daily_loss_pct))
+        return BR.build_console_broker(
+            enabled=bool(lv.order_enabled),
+            risk=risk,
+            notional_usdt=float(lv.notional_usdt),
+            console_cfg=self._console_exchange_cfg())
+
+    def broker_status(self) -> dict:
+        """下单适配层状态快照（供 /api/evolve/status 展示）。"""
+        try:
+            return self._broker.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"enabled": False, "available": False,
+                    "init_error": f"status 失败：{exc}"}
+
+    def live_status(self) -> dict:
+        """live/paper 配置快照（供前端配置面板回显，不含 Key）。"""
+        lv = self.cfg.live
+        return {
+            "order_enabled": bool(lv.order_enabled),
+            "sandbox": bool(lv.sandbox),
+            "symbol": lv.symbol,
+            "leverage": int(lv.leverage),
+            "notional_usdt": float(lv.notional_usdt),
+            "max_notional_pct": float(lv.max_notional_pct),
+            "max_positions": int(lv.max_positions),
+            "max_daily_loss_pct": float(lv.max_daily_loss_pct),
+            "paper_enabled": bool(lv.paper_enabled),
+            "paper_initial_equity": float(lv.paper_initial_equity),
+            "live_enabled": bool(self.cfg.live_enabled),
+            "broker": self.broker_status(),
+        }
+
+    def _latest_bars(self, n: int = 300) -> list[dict]:
+        """取最新一段行情（优先 test 段尾部，其次 valid，最后 train）。
+
+        paper/live 推演只在最新行情上做，不用历史回测段，避免"用未来"。
+        """
+        for seg in (self._segments_test, self._segments_valid,
+                    self._segments_train):
+            if seg and seg[0]:
+                return seg[0][-n:]
+        return []
+
+    def _paper_forward(self, gene: dict, bars: list[dict]) -> dict:
+        """按回测同规则，用最新行情做一次纸面成交推演（不触达交易所）。
+
+        与 run_segment 规则一致：_signals 逐根收盘、开盘成交、止盈止损、
+        最大持仓、信号反手。只是把结果记账，不发送任何请求。
+        """
+        from .backtest import _signals, BacktestCfg
+        gene = copy.deepcopy(gene)
+        cfg = BacktestCfg(initial_equity=self.cfg.live.paper_initial_equity)
+        sig = _signals(gene, bars)
+        exit_cfg = gene["exit"]
+        sl_pct = float(exit_cfg["sl_pct"])
+        tp_pct = float(exit_cfg["tp_pct"])
+        trail_pct = float(exit_cfg["trail_pct"])
+        max_hold = int(exit_cfg["max_hold_bars"])
+        risk_pct = float(gene["sizing"]["risk_pct"])
+        equity = float(cfg.initial_equity)
+        pos: dict | None = None
+        trades: list[dict] = []
+        n = len(bars)
+        for i in range(n):
+            bar = bars[i]
+            if pos is not None:
+                side = pos["side"]
+                hit_sl = (bar["l"] <= pos["sl"]) if side == "long" else (bar["h"] >= pos["sl"])
+                hit_tp = (pos["tp"] is not None and
+                          ((bar["h"] >= pos["tp"]) if side == "long" else (bar["l"] <= pos["tp"])))
+                gap_stop = (bar["o"] <= pos["sl"]) if side == "long" else (bar["o"] >= pos["sl"])
+                gap_tp = pos["tp"] is not None and (
+                    (bar["o"] >= pos["tp"]) if side == "long" else (bar["o"] <= pos["tp"]))
+                exit_px = None
+                reason = ""
+                if gap_stop:
+                    exit_px, reason = bar["o"], "stop_gap"
+                elif gap_tp:
+                    exit_px, reason = bar["o"], "take_profit_gap"
+                elif hit_sl:
+                    exit_px, reason = pos["sl"], "stop_loss"
+                elif hit_tp:
+                    exit_px, reason = pos["tp"], "take_profit"
+                elif i - pos["entry_idx"] >= max_hold:
+                    exit_px, reason = bar["c"], "max_hold"
+                elif sig[i] != 0 and ((side == "long" and sig[i] < 0) or
+                                      (side == "short" and sig[i] > 0)):
+                    exit_px, reason = bar["c"], "signal_flip"
+                if exit_px is not None:
+                    if side == "long":
+                        gross = (exit_px - pos["entry"]) * pos["qty"]
+                    else:
+                        gross = (pos["entry"] - exit_px) * pos["qty"]
+                    fee = (pos["entry"] + exit_px) * pos["qty"] * cfg.fee_bps / 10000.0
+                    equity += gross - fee
+                    trades.append({
+                        "side": side, "entry": round(pos["entry"], 6),
+                        "exit": round(exit_px, 6), "qty": round(pos["qty"], 6),
+                        "pnl": round(gross - fee, 6), "reason": reason,
+                        "entry_t": pos["t"], "exit_t": bar["t"],
+                        "bars_held": i - pos["entry_idx"]})
+                    pos = None
+                elif trail_pct > 0:
+                    if side == "long":
+                        pos["peak"] = max(pos["peak"], bar["h"])
+                        trail_sl = pos["peak"] * (1 - trail_pct)
+                        if trail_sl > pos["sl"] and trail_sl < bar["c"] * 1.5:
+                            pos["sl"] = trail_sl
+                    else:
+                        pos["peak"] = min(pos["peak"], bar["l"])
+                        trail_sl = pos["peak"] * (1 + trail_pct)
+                        if trail_sl < pos["sl"] and trail_sl > bar["c"] * 0.5:
+                            pos["sl"] = trail_sl
+            if pos is None and sig[i] != 0 and i + 1 < n:
+                raw = bars[i + 1]["o"]
+                entry_px = raw * (1 + cfg.slippage_bps / 10000.0)
+                side = "long" if sig[i] > 0 else "short"
+                risk_amount = max(equity, 1e-9) * risk_pct
+                stop_dist = entry_px * sl_pct
+                qty = risk_amount / max(stop_dist, 1e-9)
+                notional_cap = max(equity, 1e-9) * 5.0
+                if qty * entry_px > notional_cap:
+                    qty = notional_cap / max(entry_px, 1e-9)
+                pos = {
+                    "side": side, "entry": entry_px, "entry_idx": i + 1,
+                    "t": bars[i + 1]["t"],
+                    "sl": entry_px * (1 - sl_pct) if side == "long" else entry_px * (1 + sl_pct),
+                    "tp": (entry_px * (1 + tp_pct)) if (side == "long" and tp_pct > 0)
+                          else ((entry_px * (1 - tp_pct)) if (side == "short" and tp_pct > 0) else None),
+                    "peak": entry_px, "qty": qty}
+        if pos is not None:
+            exit_px = bars[-1]["c"]
+            if pos["side"] == "long":
+                gross = (exit_px - pos["entry"]) * pos["qty"]
+            else:
+                gross = (pos["entry"] - exit_px) * pos["qty"]
+            fee = (pos["entry"] + exit_px) * pos["qty"] * cfg.fee_bps / 10000.0
+            equity += gross - fee
+            trades.append({
+                "side": pos["side"], "entry": round(pos["entry"], 6),
+                "exit": round(exit_px, 6), "qty": round(pos["qty"], 6),
+                "pnl": round(gross - fee, 6), "reason": "data_end",
+                "entry_t": pos["t"], "exit_t": bars[-1]["t"],
+                "bars_held": n - 1 - pos["entry_idx"]})
+        return {"equity": round(equity, 4),
+                "return_pct": round((equity / float(cfg.initial_equity) - 1.0) * 100.0, 4),
+                "trades": trades, "n_trades": len(trades)}
+
+    def _paper_step(self, top: dict) -> None:
+        """paper 模式：在最新行情上按回测规则做纸面成交推演并记账（不下单）。"""
+        bars = self._latest_bars(300)
+        if len(bars) < 30:
+            log.warning("paper 纸面推演跳过：最新行情不足 30 根")
+            return
+        try:
+            fwd = self._paper_forward(top["gene"], bars)
+        except Exception as exc:  # noqa: BLE001 - 推演失败不影响主流程
+            log.warning("paper 纸面推演失败（跳过记账）：%s", exc)
+            return
+        wins = sum(1 for t in fwd["trades"] if t["pnl"] > 0)
+        record = {
+            "ts": int(time.time()),
+            "generation": self.generation,
+            "gene": top["gene"]["name"],
+            "kind": "paper_trade",            # 由 paper_replay 升级为真实纸面成交
+            "equity": fwd["equity"],
+            "return_pct": fwd["return_pct"],
+            "n_trades": fwd["n_trades"],
+            "win_rate_pct": round(wins / fwd["n_trades"] * 100.0, 2) if fwd["n_trades"] else 0.0,
+            "trades": fwd["trades"][-5:],
+            "bars": len(bars),
+            "note": "最新行情纸面成交推演（规则与回测一致），未触达交易所",
+        }
+        store.append_paper(self.workdir, record)
+        log.info("paper 纸面成交推演完成：%s 收益 %s%%（%d 笔）",
+                 top["gene"]["name"], fwd["return_pct"], fwd["n_trades"])
+
+    def _live_step(self, top: dict) -> None:
+        """live 模式：冠军策略在最新信号上通过控制台 broker 真实下单。
+
+        双重批准已由 start()/set_mode() 保证（order_enabled + 确认词）。
+        只在最新信号出现且无持仓时开仓；有持仓时按止盈止损/信号反手处理。
+        任何护栏拦截只记录，不崩溃主循环。
+        """
+        if not self._broker.available:
+            log.warning("live 下单跳过：broker 不可用")
+            return
+        bars = self._latest_bars(300)
+        if len(bars) < 30:
+            log.warning("live 下单跳过：最新行情不足 30 根")
+            return
+        try:
+            from .backtest import _signals
+            sig = _signals(top["gene"], bars)
+            last_sig = sig[-1] if sig else 0
+            lv = self.cfg.live
+            positions = self._broker.positions()
+            open_pos = next((p for p in positions
+                             if str(getattr(p, "symbol", "") or "").upper()
+                             == str(self._broker.symbol).upper()), None)
+            side_txt = "long" if last_sig > 0 else ("short" if last_sig < 0 else "")
+            # 有持仓：信号反手或平仓
+            if open_pos is not None and side_txt:
+                p_side = str(getattr(open_pos, "side", "") or "").lower()
+                if (p_side == "long" and last_sig < 0) or (p_side == "short" and last_sig > 0):
+                    self._broker.close_position(confirm="LIVE")
+                    self._emit("live_order", generation=self.generation,
+                               action="close_flip", side=p_side,
+                               gene=top["gene"]["name"])
+            # 无持仓且新信号：开仓
+            if open_pos is None and side_txt:
+                price = float(bars[-1]["c"])
+                qty = float(lv.notional_usdt) / max(price, 1e-9)
+                self._broker.place_market(
+                    "buy" if last_sig > 0 else "sell", qty,
+                    client_id=f"evo-{self.generation}",
+                    price_hint=price, confirm="LIVE")
+                self._emit("live_order", generation=self.generation,
+                           action="open", side=side_txt, qty=round(qty, 6),
+                           gene=top["gene"]["name"])
+        except Exception as exc:  # noqa: BLE001 - 下单失败只记录，不崩主循环
+            log.warning("live 下单失败（已记录，不影响主流程）：%s", exc)
+            self._emit("live_order_error", generation=self.generation,
+                       error=str(exc)[:160])
+
+    def _step_generation(self) -> bool:
+        """评估当前种群，记录并通知。不算繁殖。
+
+        返回 False 表示因停止请求中断，未记录这一代。
+        """
+        self._interrupted = False
+        with self._lock:
+            self.current_generation = self.generation + 1
+        gen = self.current_generation
+        self._emit("generation_start", generation=gen,
+                   population_size=len(self.population))
+        # 上一代已评估个体的指纹：用于识别本代繁殖真正新增的个体。
+        prev_fps = {G.fingerprint(x["gene"]) for x in self.scored}
+        scored = self.score_population()
+        if self._interrupted:
+            self._emit("generation_aborted", generation=gen,
+                       scored=len(scored), total=len(self.population))
+            with self._lock:
+                self.current_generation = 0
+            return False
+        self.scored = scored
+        top = scored[0] if scored else None
+        born = [x for x in scored
+                if G.fingerprint(x["gene"]) not in prev_fps]
+
+        with self._lock:
+            self.generation += 1
+            if top is not None:
+                improved = (self.best_fitness is None
+                            or top["fitness"] > float(self.best_fitness))
+                if improved:
+                    self.best_fitness = top["fitness"]
+                    self.champion = {
+                        "gene": top["gene"],
+                        "fitness": top["fitness"],
+                        "metrics": top["metrics"],
+                        "valid": top.get("valid"),
+                        # E7：valid 晋级门槛标记（纯披露，不改冠军=按 train fitness）
+                        "valid_passed": bool(top.get("valid_passed", True)),
+                        "valid_reason": top.get("valid_reason", ""),
+                        "generation": self.generation,
+                        "ts": int(time.time()),
+                    }
+                if self.cfg.mode == "paper":
+                    self._paper_step(top)
+                elif self.cfg.mode == "live":
+                    self._live_step(top)
+            self._record_generation(scored, born)
+            self._save()
+
+        self._emit(
+            "generation_end", generation=self.generation,
+            champion=top["gene"]["name"] if top else "",
+            fitness=top["fitness"] if top else None,
+            llm_provider=self._latest_provider())
+        with self._lock:
+            self.current_generation = 0
+
+        if top is not None:
+            log.info("第 %d 代完成：冠军 %s fitness=%s",
+                     self.generation, top["gene"]["name"], top["fitness"])
+            self._notify_generation(top)
+            if self.champion is not None and self.champion.get("generation") == self.generation:
+                self._notify_champion(top)
+        return True
+
+    def _notify_generation(self, top: dict) -> None:
+        from . import notify as N
+        if self._notifier is None or not self._notifier.enabled:
+            return
+        if not self.cfg.notify.on_generation:
+            return
+        text = N.format_generation(self.generation, top["gene"]["name"],
+                                   top["metrics"],
+                                   {"name": self.champion["gene"]["name"],
+                                    "fitness": self.best_fitness} if self.champion else None)
+        self._notify(text)
+
+    def _notify_champion(self, top: dict) -> None:
+        from . import notify as N
+        if self._notifier is None or not self._notifier.enabled:
+            return
+        if not self.cfg.notify.on_champion:
+            return
+        self._notify(N.format_champion(top["gene"], top["metrics"], self.cfg.mode))
+
+    # ---------- 中断恢复 ----------
+    @staticmethod
+    def _fingerprints(items: list[dict]) -> list[str]:
+        """scored 项（含 gene 键）或种群基因（直接是基因）的指纹集合。"""
+        fps: list[str] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            gene = item.get("gene")
+            if not isinstance(gene, dict):
+                gene = item
+            fps.append(G.fingerprint(gene))
+        return sorted(fps)
+
+    def _resume_prepare(self) -> bool:
+        """补上“已记录本代、尚未繁殖”窗口丢失的繁殖。
+
+        停止/重启若落在 _record_generation 之后、_breed 之前，工作目录
+        保存的种群仍是刚记录过的同一批基因；直接开跑会把它们重复记成
+        下一代（population_sig 相同、best_new 为空）。此处先补一次繁殖，
+        保证每一代都有真实基因变化。返回是否补过繁殖。
+        """
+        if self._stop.is_set() or not self.population:
+            return False
+        rescored = False
+        if self.scored:
+            pending = (self._fingerprints(self.scored)
+                       == self._fingerprints(self.population))
+        else:
+            pending = bool(self._last_record_sig) and (
+                self._last_record_sig
+                == I.population_signature([{"gene": g}
+                                           for g in self.population]))
+            if pending:
+                # 服务重启后内存里没有评分，需先重评分同一批基因才能繁殖；
+                # 这不是新的一代，因此不发候选事件、不写记录。
+                recovered = self.score_population(emit=False)
+                if self._interrupted or self._stop.is_set() or not recovered:
+                    return False
+                self.scored = recovered
+                rescored = True
+        if not pending:
+            return False
+        bred = self._breed(self.scored)
+        if self._stop.is_set() or bred is self.population:
+            return False
+        self.population = bred
+        self._emit("resume_breed", generation=self.generation,
+                   population_size=len(self.population), rescored=rescored)
+        log.info("恢复中断窗口：第 %d 代记录后未繁殖，已补繁殖 %d 个基因（重评分=%s）",
+                 self.generation, len(self.population), rescored)
+        return True
+
+    # ---------- 主循环 ----------
+    def _run(self, generations: int | None) -> None:
+        target = max(1, int(generations if generations is not None
+                            else self.cfg.evolution.generations))
+        try:
+            with self._lock:
+                self.last_error = ""
+                self.current_generation = 0
+                self._interrupted = False
+                self._target_generations = target
+                if not self._stop.is_set():
+                    self.phase = "running"
+            self._emit("run_start", target_generations=target,
+                       mode=self.cfg.mode,
+                       llm_enabled=bool(self.cfg.llm.enabled),
+                       llm_max_tokens=int(self.cfg.llm.max_tokens),
+                       population_size=len(self.population))
+            if not self._stop.is_set():
+                self.ensure_data()
+            if not self._stop.is_set() and not self.population:
+                self._init_population()
+                self._emit("population_ready",
+                           population_size=len(self.population))
+            if not self._stop.is_set():
+                self._resume_prepare()
+            for _ in range(target):
+                if self._stop.is_set():
+                    break
+                if not self._step_generation():
+                    break
+                if self._stop.is_set():
+                    break
+                self.population = self._breed(self.scored)
+            # E7：最终报告——test 段只在此打开一次（不在每代评估）。
+            if not self._stop.is_set() and self.champion is not None:
+                champ_gene = self.champion.get("gene")
+                if champ_gene:
+                    self.evaluate_test_once(champ_gene)
+                    # E6：walk-forward 同样只在最终报告算一次（不进每代/冠军选择）。
+                    # 失败只置 None，不影响主流程。
+                    try:
+                        folds = int(getattr(
+                            self.cfg.evolution, "walk_forward_folds", 0) or 3)
+                        self._walk_forward_result = self.walk_forward(
+                            champ_gene, folds=folds)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("E6 walk-forward 展示失败（置空，不影响主流程）：%s", exc)
+                        self._walk_forward_result = None
+                # 最终结论展示：补写一张含 test + walk_forward 的决策卡。
+                if not self._stop.is_set():
+                    self._write_final_report(self.champion)
+            log.info("进化结束：共 %d 代，最优 fitness=%s", self.generation, self.best_fitness)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("进化循环异常")
+            with self._lock:
+                self.last_error = str(exc)[:500]
+            self._emit("error", stage="run", message=str(exc)[:300])
+        finally:
+            stopped = self._stop.is_set()
+            with self._lock:
+                self.phase = "stopped" if stopped else "idle"
+                self.current_generation = 0
+                self._target_generations = 0
+                err = self.last_error
+                gen = self.generation
+                best = self.best_fitness
+            self._save()
+            self._emit("run_end", stopped=stopped, generation=gen,
+                       best_fitness=best, error=(err or "")[:200])
+
+    def start(self, generations: int | None = None) -> dict:
+        if self.cfg.mode == "live":
+            # live 必须已具备真实下单条件（order_enabled + broker 可用），否则拒绝。
+            if not self.cfg.live.order_enabled:
+                raise ModeError("live 模式未批准真实下单（live.order_enabled=false）。"
+                                "请在 evolve_config.json 开启，并再次确认确认词 LIVE。")
+            if not self._broker.available:
+                raise ModeError(
+                    f"live 下单适配层不可用：{getattr(self._broker, '_init_error', '') or '控制台 broker 未就绪'}。"
+                    "真实下单未启用，禁止运行 live。")
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise ModeError("进化已在运行中")
+            self._stop.clear()
+            self.last_error = ""
+            self._interrupted = False
+            self.phase = "running"
+            self.current_generation = 0
+            self._target_generations = max(
+                1, int(generations if generations is not None
+                       else self.cfg.evolution.generations))
+            self._thread = threading.Thread(
+                target=self._run, args=(generations,), name="evolve-loop", daemon=True)
+            self._thread.start()
+        return {"ok": True, "phase": "running", "message": "进化已启动"}
+
+    def stop(self, wait_sec: float = 0.0) -> dict:
+        """请求停止：立即返回，最多等当前一个原子小步（回测/LLM 调用）结束。
+
+        重复调用幂等：不会重复发事件，也不会报错。
+        """
+        with self._lock:
+            already = self._stop.is_set()
+            t = self._thread
+            alive = bool(t is not None and t.is_alive())
+            if alive and not already:
+                self.phase = "stopping"
+            phase = self.phase
+        if not already:
+            self._stop.set()
+            if alive:
+                self._emit("stop_requested", generation=self.current_generation,
+                           message="收到停止请求，等当前原子步完成后退出")
+        if wait_sec > 0 and t is not None and t.is_alive():
+            t.join(timeout=wait_sec)
+        with self._lock:
+            alive = bool(self._thread is not None and self._thread.is_alive())
+            phase = self.phase
+            stopping = bool(alive and phase == "stopping")
+        if not alive:
+            message = "未在运行" if not already else "已停止"
+        else:
+            message = "停止中…" if stopping else "已请求停止"
+        return {"ok": True, "stopping": stopping, "phase": phase,
+                "message": message}
+
+    def run_blocking(self, generations: int | None = None) -> dict:
+        """同步跑完（CLI 冒烟/测试用）。"""
+        self._stop.clear()   # 新一次运行不应继承上一次的停止请求
+        self._run(generations)
+        return {"ok": not self.last_error, "generation": self.generation,
+                "best_fitness": self.best_fitness, "error": self.last_error}
+
+    # ---------- 模式 ----------
+    def set_mode(self, mode: str, confirm: str = "") -> dict:
+        mode = str(mode or "").strip().lower()
+        if mode not in C.VALID_MODES:
+            raise ModeError(f"未知模式：{mode}（可选 learning/paper/live）")
+        with self._lock:
+            if mode == "live":
+                if not self.cfg.live_enabled:
+                    raise ModeError(
+                        "live 模式需要先在 evolve_config.json 设置 live_enabled=true（配置级批准），"
+                        "并在接口输入确认词 LIVE。当前未批准。")
+                if str(confirm).strip().upper() != LIVE_CONFIRM_WORD:
+                    raise ModeError("切到 live 需要在 confirm 字段输入确认词 LIVE。"
+                                    "live 模式会按冠军策略在最新信号上真实下单"
+                                    "（需另设 live.order_enabled=true）。")
+            if mode == "paper" and self.phase == "running":
+                raise ModeError("运行中不能切换模式，请先停止进化。")
+            if mode == "paper":
+                if str(confirm).strip().upper() != PAPER_CONFIRM_WORD:
+                    raise ModeError("纸面成交需要明确批准：在 confirm 字段输入确认词 PAPER。")
+            self.cfg.mode = mode
+            C.save_config(self.workdir, self.cfg)
+            self._save()
+        return {"ok": True, "mode": mode}
+
+    def live_approve(self, enabled: bool) -> dict:
+        """配置级 live 批准开关（仍需接口确认词 LIVE）。"""
+        self.cfg.live_enabled = bool(enabled)
+        C.save_config(self.workdir, self.cfg)
+        return {"ok": True, "live_enabled": self.cfg.live_enabled}
+
+    def update_live(self, *, order_enabled: bool | None = None,
+                    sandbox: bool | None = None, symbol: str | None = None,
+                    leverage: int | None = None, notional_usdt: float | None = None,
+                    max_notional_pct: float | None = None,
+                    max_positions: int | None = None,
+                    max_daily_loss_pct: float | None = None,
+                    paper_enabled: bool | None = None,
+                    paper_initial_equity: float | None = None,
+                    confirm: str | None = None) -> dict:
+        """热更新 live/paper 下单配置（保存后重建 broker，立即生效）。
+
+        开真实下单（order_enabled=true）需要确认词 LIVE；关掉（false）不需要。
+        """
+        with self._lock:
+            if self.phase in ("running", "stopping"):
+                raise ModeError("运行中不能改下单配置，请先停止进化。")
+            lv = self.cfg.live
+            # 开真实下单前强制确认（防误触，页面与接口同守）
+            if order_enabled is not None and bool(order_enabled) and lv.order_enabled is False:
+                if str(confirm or "").strip().upper() != LIVE_CONFIRM_WORD:
+                    raise ModeError(
+                        "开启真实下单需在 confirm 字段输入确认词 LIVE。"
+                        "请确认当前是模拟盘（sandbox=true）后再开。")
+            if order_enabled is not None:
+                lv.order_enabled = bool(order_enabled)
+            if sandbox is not None:
+                lv.sandbox = bool(sandbox)
+            if symbol is not None:
+                lv.symbol = str(symbol).strip() or lv.symbol
+            if leverage is not None:
+                lv.leverage = int(max(1, min(125, leverage)))
+            if notional_usdt is not None:
+                lv.notional_usdt = float(max(0.0, min(10000.0, notional_usdt)))
+            if max_notional_pct is not None:
+                lv.max_notional_pct = float(max(0.001, min(1.0, max_notional_pct)))
+            if max_positions is not None:
+                lv.max_positions = int(max(1, min(20, max_positions)))
+            if max_daily_loss_pct is not None:
+                lv.max_daily_loss_pct = float(max(0.001, min(1.0, max_daily_loss_pct)))
+            if paper_enabled is not None:
+                lv.paper_enabled = bool(paper_enabled)
+            if paper_initial_equity is not None:
+                lv.paper_initial_equity = float(
+                    max(1.0, min(1_000_000.0, paper_initial_equity)))
+            C.save_config(self.workdir, self.cfg)
+            # 立即重建 broker（order_enabled / 风控参数变化都要生效）
+            self._broker = self._build_broker()
+            self._emit("live_config", order_enabled=bool(lv.order_enabled),
+                       sandbox=bool(lv.sandbox), symbol=lv.symbol,
+                       notional_usdt=float(lv.notional_usdt),
+                       available=self._broker.available)
+            return {"ok": True, "live": self.broker_status()}
+
+    # ---------- 配置热更新 ----------
+    def update_llm(self, *, base_url: str | None = None, model: str | None = None,
+                   api_key: str | None = None, timeout_sec: int | None = None,
+                   max_tokens: int | None = None, enabled: bool | None = None,
+                   generate_per_round: int | None = None,
+                   fallback_enabled: bool | None = None,
+                   fallback_name: str | None = None,
+                   fallback_base_url: str | None = None,
+                   fallback_model: str | None = None,
+                   fallback_api_key: str | None = None,
+                   fallback_timeout_sec: int | None = None) -> dict:
+        llm = self.cfg.llm
+        if base_url is not None:
+            llm.base_url = str(base_url).strip()
+        if model is not None:
+            llm.model = str(model).strip()
+        if timeout_sec is not None:
+            llm.timeout_sec = max(5, min(600, int(timeout_sec)))
+        if max_tokens is not None:
+            llm.max_tokens = max(256, min(16384, int(max_tokens)))
+        if enabled is not None:
+            llm.enabled = bool(enabled)
+        if generate_per_round is not None:
+            llm.generate_per_round = max(0, min(6, int(generate_per_round)))
+        if api_key is not None and str(api_key).strip():
+            C.write_env_secret(self.workdir / ".env", llm.api_key_env, str(api_key).strip())
+
+        fallback_requested = any((
+            fallback_enabled is not None,
+            fallback_name is not None,
+            fallback_base_url is not None,
+            fallback_model is not None,
+            fallback_timeout_sec is not None,
+            fallback_api_key is not None and bool(str(fallback_api_key).strip()),
+        ))
+        if fallback_requested:
+            if llm.fallback is None:
+                llm.fallback = C.LLMProviderCfg()
+            fb = llm.fallback
+            if fallback_enabled is not None:
+                fb.enabled = bool(fallback_enabled)
+            if fallback_name is not None:
+                fb.name = str(fallback_name).strip() or "fallback"
+            if fallback_base_url is not None:
+                fb.base_url = str(fallback_base_url).strip()
+            if fallback_model is not None:
+                fb.model = str(fallback_model).strip()
+            if fallback_timeout_sec is not None:
+                fb.timeout_sec = max(5, min(600, int(fallback_timeout_sec)))
+            if fallback_api_key is not None and str(fallback_api_key).strip():
+                if not fb.api_key_env:
+                    fb.api_key_env = "EVOLVE_LLM_FALLBACK_API_KEY"
+                C.write_env_secret(self.workdir / ".env", fb.api_key_env,
+                                   str(fallback_api_key).strip())
+
+        C.save_config(self.workdir, self.cfg)
+        self._llm_client = None   # 重建
+        self._llm_build()
+        return {"ok": True, "llm": self.llm_status()}
+
+    @staticmethod
+    def _mask_key(key: str) -> str:
+        return (key[:3] + "****" + key[-4:]) if len(key) > 8 else ("****" if key else "")
+
+    def _provider_status(self, provider: C.LLMProviderCfg, role: str,
+                         *, enabled: bool | None = None) -> dict:
+        key = os.environ.get(provider.api_key_env, "") or ""
+        last_error = ""
+        if isinstance(self._llm_client, LLMRouter):
+            last_error = self._llm_client.last_errors.get(provider.name, "")
+        latest = self._latest_provider()
+        return {
+            "name": provider.name,
+            "role": role,
+            "enabled": bool(provider.enabled) if enabled is None else bool(enabled),
+            "configured": bool(provider.base_url and provider.model),
+            "base_url": provider.base_url,
+            "model": provider.model,
+            "timeout_sec": provider.timeout_sec,
+            "has_key": bool(key),
+            "key_mask": self._mask_key(key),
+            "last_error": last_error,
+            "active": bool(latest and latest == provider.name),
+        }
+
+    def llm_status(self) -> dict:
+        key = os.environ.get(self.cfg.llm.api_key_env, "")
+        primary = self.cfg.llm.primary_provider()
+        primary_status = self._provider_status(
+            primary, "primary", enabled=self.cfg.llm.enabled)
+        providers = [primary_status]
+        if self.cfg.llm.fallback is not None:
+            fallback_status = self._provider_status(self.cfg.llm.fallback, "fallback")
+            providers.append(fallback_status)
+        else:
+            fallback_status = {
+                "name": "fallback", "role": "fallback", "enabled": False,
+                "configured": False, "base_url": "", "model": "",
+                "timeout_sec": 60, "has_key": False, "key_mask": "",
+                "last_error": "", "active": False,
+            }
+            providers.append(fallback_status)
+        return {
+            "enabled": self.cfg.llm.enabled,
+            "base_url": self.cfg.llm.base_url,
+            "model": self.cfg.llm.model,
+            "timeout_sec": self.cfg.llm.timeout_sec,
+            "max_tokens": self.cfg.llm.max_tokens,
+            "has_key": bool(key),
+            "key_mask": self._mask_key(key),
+            "ready": bool(self._llm_client is not None),
+            "last_error": self._advisor.last_error if self._advisor else "",
+            "latest_provider": self._latest_provider(),
+            "providers": providers,
+            "fallback": fallback_status,
+        }
+
+    def test_llm(self) -> dict:
+        if self._llm_client is None:
+            return {"ok": False, "providers": [],
+                    "error": "LLM 未启用或未配置 base_url/model"}
+        out = self._llm_client.test_connection()
+        if isinstance(out, dict) and "providers" not in out:
+            out = {**out, "providers": [{"name": "primary", **out}]}
+        return out
+
+    def update_data(self, *, source: str | None = None,
+                    symbols=None, interval: str | None = None,
+                    bars=None, console_data_dir: str | None = None) -> dict:
+        """切换行情源/标的/周期（下一次 ensure_data 生效，不重启）。"""
+        with self._lock:
+            if self.phase in ("running", "stopping"):
+                raise ModeError("运行中不能切换数据源，请先停止进化。")
+            data = self.cfg.data
+            if source is not None:
+                src = str(source).strip().lower()
+                if src not in ("binance", "weex", "console", "synthetic"):
+                    raise ModeError("数据源只能是 binance / weex / console")
+                data.source = src
+            if symbols is not None:
+                raw = symbols.split(",") if isinstance(symbols, str) else list(symbols)
+                clean: list[str] = []
+                for item in raw:
+                    sym = "".join(ch for ch in str(item).upper()
+                                  if ch.isalnum() or ch in "/:_-")
+                    if sym and sym not in clean:
+                        clean.append(sym)
+                if not clean or len(clean) > 5:
+                    raise ModeError("标的数量必须在 1~5 之间")
+                data.symbols = clean
+            if interval is not None:
+                tf = str(interval).strip()
+                if tf not in M._INTERVAL_SEC:
+                    raise ModeError(f"不支持的周期 {tf!r}")
+                if data.source == "weex" and tf not in M.WEEX_INTERVALS:
+                    raise ModeError(
+                        f"WEEX 不支持周期 {tf!r}，可选：{', '.join(sorted(M.WEEX_INTERVALS))}")
+                data.interval = tf
+            if bars is not None:
+                n = int(bars)
+                # E7：扩历史上限放开到 7200+（15m × 75 天）。Binance 自动分页；
+                # WEEX/console 仍受各自单次上限约束。
+                if not 200 <= n <= M.BINANCE_MAX_BARS * M.BINANCE_MAX_PAGES:
+                    raise ModeError(
+                        f"bars 必须在 200~{M.BINANCE_MAX_BARS * M.BINANCE_MAX_PAGES} 之间")
+                if data.source == "weex" and n > M.WEEX_MAX_BARS:
+                    raise ModeError("WEEX 单次最多 1000 根 K 线")
+                data.bars = n
+            if data.source == "weex" and data.interval not in M.WEEX_INTERVALS:
+                raise ModeError(
+                    f"WEEX 不支持周期 {data.interval!r}，可选："
+                    f"{', '.join(sorted(M.WEEX_INTERVALS))}")
+            if console_data_dir is not None:
+                data.console_data_dir = str(console_data_dir).strip()
+            C.save_config(self.workdir, self.cfg)
+            self._data_loaded = False
+            self._segments_train = []
+            self._segments_valid = []
+            self._segments_test = []
+            self._test_evaluated = False
+            self._test_result = None
+            self._emit("data_config", source=data.source,
+                       symbols=list(data.symbols), interval=data.interval,
+                       bars=int(data.bars))
+            return {"ok": True, "data": self._data_meta()}
+
+    def _data_meta(self) -> dict:
+        ev = self.cfg.evolution
+        return {
+            "source": self.cfg.data.source,
+            "symbols": list(self.cfg.data.symbols),
+            "interval": self.cfg.data.interval,
+            "bars": self.cfg.data.bars,
+            "loaded": self._data_loaded,
+            "train_segments": len(self._segments_train),
+            # E7：三段切分 + 测试段状态（只在最终报告打开）
+            "train_frac": float(getattr(ev, "train_frac", 0.7)),
+            "valid_frac": float(getattr(ev, "valid_frac", 0.15)),
+            "test_frac": float(getattr(ev, "test_frac", 0.15)),
+            "test_evaluated": self._test_evaluated,
+            "test_bars": len(self._segments_test[0]) if self._segments_test else 0,
+            "valid_bars": len(self._segments_valid[0]) if self._segments_valid else 0,
+            "recommended_sources": (["binance"] if self.cfg.mode == "learning"
+                                    else ["weex", "console"]),
+            "console_data_dir": self.cfg.data.console_data_dir,
+            "weex_base": self.cfg.data.weex_base,
+        }
+
+    def decisions_view(self, limit: int = 20, offset: int = 0) -> dict:
+        cards = store.load_decisions(self.workdir, limit=limit, offset=offset)
+        return {"ok": True, "cards": cards,
+                "total": store.count_jsonl(store.decisions_path(self.workdir)),
+                "offset": max(0, int(offset or 0)),
+                "limit": max(1, min(int(limit or 20), 200))}
+
+    def experience_view(self, limit: int = 20, offset: int = 0,
+                        mark: str | None = None) -> dict:
+        cards = store.load_experience(self.workdir, limit=limit,
+                                      offset=offset, mark=mark)
+        return {"ok": True, "cards": cards,
+                "total": store.count_experience(self.workdir, mark=mark or None),
+                "offset": max(0, int(offset or 0)),
+                "limit": max(1, min(int(limit or 20), 100)),
+                "mark": mark or ""}
+
+    def mark_experience(self, card_id: str, mark: str) -> dict:
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            raise ModeError("card_id 不能为空")
+        marks = store.save_mark(self.workdir, card_id, mark)
+        return {"ok": True, "id": card_id,
+                "mark": marks.get(card_id, ""), "marks": len(marks)}
+
+    def console_view(self) -> dict:
+        if self._console_client is None:
+            return {"ok": False, "error": "控制台聚合未初始化"}
+        try:
+            return self._console_client.overview()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "degraded": True,
+                    "error": f"控制台聚合失败：{exc}"[:300]}
+
+    def assist_context(self) -> dict:
+        with self._lock:
+            champion = copy.deepcopy(self.champion) if self.champion else None
+            data = self._data_meta()
+        gene = (champion or {}).get("gene")
+        return {
+            "mode": self.cfg.mode,
+            "phase": self.phase,
+            "generation": self.generation,
+            "best_fitness": self.best_fitness,
+            "data": data,
+            "champion": {
+                "name": (champion or {}).get("gene", {}).get("name", ""),
+                "fitness": (champion or {}).get("fitness"),
+                "metrics": (champion or {}).get("metrics"),
+                "valid": (champion or {}).get("valid"),
+                "gene": I._gene_view(gene) if gene else None,
+            } if champion else None,
+            "recent_decisions": store.load_decisions(self.workdir, limit=5),
+            "experience": store.load_experience(self.workdir, limit=5),
+            "note": "只读上下文，已剔除密钥与账户信息；基于历史回测，不构成投资建议。",
+        }
+
+    def ask_assist(self, question: str) -> dict:
+        if self._assist is None:
+            return {"ok": False, "error": "ASSIST 未初始化"}
+        return self._assist.ask(question)
+
+    # ---------- 查询 ----------
+    def snapshot(self) -> dict:
+        with self._lock:
+            running = bool(self._thread is not None and self._thread.is_alive())
+            paper_records = store.load_paper(self.workdir, limit=20)
+            snap = {
+                "ok": True,
+                "mode": self.cfg.mode,
+                "live_enabled": self.cfg.live_enabled,
+                "executor_ready": self._broker.available if self._broker else False,
+                "broker": self.broker_status(),
+                "live": self.live_status(),
+                "phase": self.phase,
+                "running": running,
+                "generation": self.generation,
+                "current_generation": self.current_generation,
+                "target_generations": self._target_generations,
+                "best_fitness": self.best_fitness,
+                "champion": self.champion,
+                "population_size": len(self.population),
+                "llm": self.llm_status(),
+                "notify": self._notifier.status if self._notifier else {"enabled": False, "reason": "未初始化"},
+                "data": self._data_meta(),
+                "console": {
+                    "base_url": self.cfg.console.base_url or "http://127.0.0.1:8788",
+                    "has_token": bool(os.environ.get(self.cfg.console.token_env, "")),
+                    "cache_sec": self.cfg.console.cache_sec,
+                },
+                "assist": {
+                    "enabled": bool(self.cfg.assist.enabled),
+                    "llm_ready": bool(self.cfg.llm.enabled and self._llm_client),
+                },
+                "decisions_count": store.count_jsonl(store.decisions_path(self.workdir)),
+                "experience_count": store.count_jsonl(store.experience_path(self.workdir)),
+                "paper": {"records": len(paper_records), "recent": paper_records[-5:]},
+                # E7：test 段只在最终报告打开一次；walk-forward 结果（如有）
+                "test_result": self._test_result,
+                "walk_forward": getattr(self, "_walk_forward_result", None),
+                "last_error": self.last_error,
+                "updated_at": int(time.time()),
+            }
+        snap["latest_provider"] = self._latest_provider()
+        with self._event_lock:
+            snap["event_seq"] = self._event_seq
+        return snap
+
+    def population_view(self, limit: int = 30) -> dict:
+        with self._lock:
+            items = []
+            scored_map = {id(x["gene"]): x for x in self.scored}
+            for gene in self.population[:limit]:
+                hit = scored_map.get(id(gene))
+                items.append({
+                    "gene": gene,
+                    "fitness": hit["fitness"] if hit else None,
+                    "metrics": hit["metrics"] if hit else None,
+                    "valid": hit.get("valid") if hit else None,
+                })
+            return {"ok": True, "population": items}
+
+    def results_view(self, limit: int = 30) -> dict:
+        return {"ok": True, "results": store.load_results(self.workdir, limit=limit)}

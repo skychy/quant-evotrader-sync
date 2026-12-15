@@ -1,0 +1,36 @@
+# === 运行产物 / 大体积数据（不入库）===
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 环境变量（含密钥），只留 .env.template 模板
+.env
+.env.*
+!.env.template
+
+# 大数据/运行日志/数据库
+*.parquet
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.jsonl
+*.pkl
+*.csv
+
+# 运行时数据目录（账本、心跳、状态）
+data/
+*.bak
+
+# 可视化临时产物
+*.png
+*.jpg
+*.jpeg
+
+# IDE / 系统
+.vs/
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
