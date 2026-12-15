@@ -32,7 +32,7 @@
 ```
 
 - `EvoTrader v2` 的 `PYTHONPATH` 含 `/opt/quant-agent`（复用 `tradeagent.broker.WeexBroker`、`tradeagent.qqbot`、`tradeagent.config`）。
-- LiveOps live/sim **同源**：`engine.py`、`broker.py`、`run.py` 完全一致；仅 `api.py` 有差异（sim 把 `/api/evolve/*` 重定向到 8777）。
+- LiveOps live/sim **同源**：`engine.py`、`broker.py`、`run.py`、`api.py` 完全一致（重构后 `api.py.sim` 已删除，两环境共用同一份 `api.py`）。
 - `EvoTrader v2` 的进化控制台 `/evolve` 是**权威**实现；LiveOps 控制台导航里的"进化交易员"入口已指向 8777。
 
 ## 三、代码来源与完整性
@@ -42,7 +42,7 @@
 | 子项目 | 文件数 | Python 编译 | 校验 |
 |---|---|---|---|
 | `evotrader-v2/` | 116 | ✅ 全过 | 关键 8 文件与服务器 SAME |
-| `quant-agent/` | 169 | ✅ 全过 | live 版源码一致；sim 版 `api.py` 单独保留 `.sim` |
+| `quant-agent/` | 169 | ✅ 全过 | live/sim 同源共用 `api.py`（`.sim` 冗余已删除） |
 
 ## 四、安全状态（交接时）
 
@@ -75,8 +75,7 @@ handover/
 │   └── deploy/evotrader.service   8777 服务
 └── quant-agent/                   LiveOps 控制台（8787 live + 8788 sim）
     ├── tradeagent/                主包（engine/broker/risk/api/qqbot/webui/…）
-    │   ├── api.py                 live 版（含 /api/evolve 路由引用）
-    │   ├── api.py.sim             sim 版（evolve 重定向到 8777）
+    │   ├── api.py                 live/sim 共用（/evolve 与 /api/evolve/* 重定向到 8777）
     │   └── webui/                 控制台前端（app.js/index.html/pnl/positions/…）
     ├── legacy-evolve/             旧版进化引擎（batch1-4，历史遗留，已被 8777 取代）
     ├── tests/                     sim 控制台测试
@@ -118,5 +117,5 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/   # 期望 200
 ## 八、已知风险 / 限制
 
 - 服务器 `/opt/quant-agent` 与 `/opt/quant-agent-sim` 各含大量 rollback/备份目录（占 150M+），接手时可清理。
-- `quant-agent/tradeagent/api.py`（live 版）引用了 `tradeagent.evolve.bridge`，但 live 未安装 evolve 模块——若访问 `/api/evolve/*` 会 500；sim 版已改为 404 重定向到 8777。**建议**：live 版 `api.py` 同样改重定向到 8777。
+- `quant-agent/tradeagent/api.py` 已统一：`/evolve` 与 `/api/evolve/*` 均重定向/410 到 `evolve_base_url`（默认 `http://192.168.1.10:8777`），不再引用不存在的 `tradeagent.evolve` 模块（`api.py.sim` 冗余已删除，live/sim 同源共用）。
 - 交易所 DNS 污染（WEEX/Gate），配置里 `dns_seed` 已内建种子 IP；服务器直连出网不稳，EvoTrader 用种子 IP 重试。

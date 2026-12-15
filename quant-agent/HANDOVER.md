@@ -43,8 +43,7 @@ quant-agent/
 │   └── watchdog.sh              # 守护脚本
 ├── tradeagent/
 │   ├── run.py                    # 入口（起 api + wsfeed）
-│   ├── api.py                    # HTTP API + webui 静态托管（8787 用的 live 版）
-│   ├── api.py.sim                # 8788 用的 sim 版（含 /evolve 重定向到 8777）
+│   ├── api.py                    # HTTP API + webui 静态托管（live/sim 共用；/evolve 与 /api/evolve/* 重定向到 8777）
 │   ├── engine.py                 # 策略引擎主循环
 │   ├── broker.py                 # WeexBroker：下单/平仓/撤单/杠杆/持仓
 │   ├── exchange_broker.py        # 交易所适配层
@@ -58,7 +57,7 @@ quant-agent/
 │   ├── dnsfix.py                 # WEEX 出网 DNS 种子直连（关键）
 │   ├── keystore.py               # 凭证存储
 │   └── webui/                    # 控制台前端（index/pnl/positions/risk/trades/profile）
-├── legacy-evolve/                # 旧版 EvoTrader（历史遗留，api 已重定向到 8777，勿再开发）
+├── _archive/                     # 历史遗留归档（legacy-evolve 旧版 EvoTrader，已由 8777 取代，勿开发）
 └── tests/                        # 单元测试（含 evolve 批次测试、P0 安全测试）
 ```
 
@@ -126,11 +125,10 @@ python -m pytest tests -q        # 或 unittest
 
 ## 7. 待修问题 / 已知风险（接手重点）
 
-1. **live 版 `api.py` 引用不存在的 `tradeagent.evolve` 模块**
-   - `/opt/quant-agent/tradeagent/` 下**没有** `evolve` 目录，访问 `/api/evolve/*` 会 500
-   - **sim 版 `api.py`（本包 `api.py.sim`）已修好**：把 `/evolve` 重定向到 8777
-   - **建议**：用 `api.py.sim` 的逻辑替换 live 版，或直接删掉 live 的 evolve 路由
-2. **`legacy-evolve/` 是历史遗留**：旧版 EvoTrader 已独立成 8777，此目录仅留档，**不要再在上面开发**
+1. **`api.py` 已统一（重构完成）**：`/evolve` 与 `/api/evolve/*` 均重定向/410 到 `api.evolve_base_url`
+   - 默认 `http://192.168.1.10:8777`（局域网可达，勿写 127.0.0.1）
+   - 不再引用不存在的 `tradeagent.evolve` 模块（`api.py.sim` 冗余已删除，live/sim 共用同一份 `api.py`）
+2. **`legacy-evolve/` 已归档**：移入 `_archive/legacy-evolve/`，旧版 EvoTrader 已由 8777 取代，**不要再在上面开发**
 3. **live 环境为实盘**（`sandbox: false`）：开启 `strategy_enabled` 前务必先确认风控参数与 `WeexBroker` 下单链路，且先跑 sim 验证
 
 ---
