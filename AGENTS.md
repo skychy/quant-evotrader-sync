@@ -69,6 +69,24 @@
 
 ---
 
+## 6b. 执行适配器双锁（EvoTrader v2 → WeexBroker）
+
+- 入口：`evotrader-v2/web/executor.py`；工厂 `build_executor(backend, order_enabled, sandbox, live_confirm, broker)`。
+- 后端：`PaperExecutor`（默认，永不触达交易所）/ `WeexBrokerExecutor`（桥接控制台 `WeexBroker`）。
+- **双锁红线**：
+  - `order_enabled=False` → 无论 backend 填什么，一律静默降级 `PaperExecutor`；
+  - `sandbox=True` → 放行（WEEX api-sim 模拟环境）；
+  - `sandbox=False` → **必须** `live_confirm == "LIVE_WEEX_CONFIRMED"`，否则抛 `LiveSafetyError` 拒绝初始化。
+- **精度硬约束**：数量必须过 `round_qty`（开仓向下、平仓向上），止损/止盈价格必须过 `round_price`；
+  取整后为 0 的数量**本地拒绝、不发请求**（避免 -1054 被当瞬时故障重试 4 次）。
+- **对账循环**：`LiveEngine._reconcile_before_decision()` 在每根 K 线收盘、AI 决策前执行；
+  交易所已无本地仓 → 判定外部止损/手动平仓 → 清本地 position/pending、结束本局、写
+  `data/exec_trades.jsonl`、QQ 通知。拉取交易所持仓失败时**跳过**（绝不误清本地仓位）。
+- 配置来源：控制台主配置的 `live` 段，或 evolve 工作目录 `evolve_config.json` 的 `live` 段
+  （`order_enabled` / `sandbox` / `live_confirm` / `notional_usdt` / `leverage`）。
+
+---
+
 ## 7. Git 基线与自动同步
 
 - 本仓库在 `work/handover/`，主分支 `main`，远程 `origin` = `https://github.com/skychy/quant-evotrader-sync.git`。

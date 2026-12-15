@@ -178,6 +178,9 @@ class LiveCfg:
     # live 真实下单
     order_enabled: bool = False        # 真实下单总开关（默认关闭，必须显式打开）
     sandbox: bool = True               # True=api-sim 模拟盘撮合；False=api-contract 实盘
+    # 真金白银实盘的二次确认魔法串。sandbox=False 时必须等于 "LIVE_WEEX_CONFIRMED"，
+    # 否则执行适配器拒绝初始化实盘后端（见 web/executor.py 双锁）。
+    live_confirm: str = ""
     symbol: str = "BTC/USDT:USDT"
     leverage: int = 5
     notional_usdt: float = 20.0        # 单笔名义额

@@ -332,6 +332,11 @@ class EpisodeRunner:
         self.atr: float | None = None
         self.upper_band = None
         self.lower_band = None
+        # 执行后端回调（可选）：纸面模式下为 None，不影响任何既有行为。
+        #   on_order(order, reason)  —— 新挂单产生时（已过精度对齐再发单）
+        #   on_exit(outcome, exit_px) —— 本局结束时（清理/平仓）
+        self.on_order = None
+        self.on_exit = None
 
     # ---------- 阶段 ----------
     @property
@@ -397,6 +402,13 @@ class EpisodeRunner:
         self.done = True
         if self.state.position is None or exit_px is not None:
             self._review_actions()
+        # 执行后端回调：本局结束（纸面模式 on_exit=None，零开销）。
+        if self.on_exit is not None:
+            try:
+                self.on_exit(outcome, exit_px)
+            except Exception:  # noqa: BLE001 - 平仓回调失败不能拖垮引擎
+                __import__("logging").getLogger(__name__).exception(
+                    "执行后端 on_exit 回调失败（已忽略）")
 
     def _review_actions(self):
         """局末复盘单动作 vs 不动；两支此后均不再决策，截止本局末根。"""
@@ -588,6 +600,13 @@ class EpisodeRunner:
         if before != st:
             self.engaged = True
             self._reviews.append((len(self._bars), self.ep.steps[-1], before, deepcopy(st)))
+            # 执行后端回调：新挂单产生（纸面模式 on_order=None，零开销）。
+            if self.on_order is not None and before.pending is None and st.pending is not None:
+                try:
+                    self.on_order(st.pending, str(dec.reason or ""))
+                except Exception:  # noqa: BLE001 - 下单失败不能拖垮决策循环
+                    log = __import__("logging").getLogger(__name__)
+                    log.exception("执行后端 on_order 回调失败（已忽略）")
         return True
 
     def _update_zone(self, dec: "BarDecision", bar):

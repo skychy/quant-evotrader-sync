@@ -26,6 +26,7 @@ from web import orderflow as OF
 from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.runner import _chart_data
+from . import executor as EXEC
 from . import binance_feed as F
 from . import binance_spot as SPOT
 from . import heat as HEAT
@@ -44,6 +45,9 @@ MAX_CATCHUP = 8          # 较长积压仅补算已有订单，不追发过期�
 
 
 SETTINGS_FILE = Path(__file__).resolve().parent / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
+
+# 执行后端（WEEX 实盘/沙盒）的成交日志：只追加，不轮转。
+EXEC_LOG = ROOT / "data" / "exec_trades.jsonl"
 
 
 _LOG = logging.getLogger(__name__)
@@ -237,10 +241,61 @@ class LiveEngine:
         self._restored_id = None
         self._save_failed = False
         self._poll_wakeup = threading.Event()
+        # 单笔名义额（USDT）：实盘下单时把价格换算成数量，默认 20U（保守）
+        self._exec_notional_usdt = 20.0
+        # ---- 执行后端（纸面 / WEEX 沙盒）：默认纸面，绝不隐式开真盘 ----
+        self.executor = self._build_executor()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
         self._load_pending()      # 恢复上次没补完标签的局（重启不丢，B 修复）
+
+    # ---------------- 执行后端 ----------------
+    def _build_executor(self) -> EXEC.BaseExecutor:
+        """按控制台配置构建执行后端。
+
+        默认走 PaperExecutor（纸面成交，与既有行为完全一致，零风险）。
+        只有当控制台主配置里显式启用 WEEX 实盘开关时，才桥接 WeexBroker。
+        任何异常（缺 Key、配置缺失）都降级为纸面，绝不阻断看盘主流程。
+        **例外**：双锁拦截（sandbox=false 且 live_confirm 不匹配）会直接抛出
+        ``LiveSafetyError``，不降级 —— 这是红线，宁可启动失败也不能静默跑。
+        """
+        try:
+            from . import _broker_factory
+            live_cfg = _broker_factory.weex_live_cfg()
+            if live_cfg is None:
+                return EXEC.PaperExecutor(symbol=self.symbol)
+            # 安全优先：先做双锁校验，再构建 broker。
+            # 顺序不能反 —— 否则 sandbox=false 且缺 Key 时会因 broker=None
+            # 静默降级纸面，绕过红线（用户以为在跑实盘，实际什么都没做）。
+            if live_cfg.get("order_enabled", False) and not live_cfg.get("sandbox", True):
+                if str(live_cfg.get("live_confirm", "")) != EXEC.LIVE_CONFIRM_TOKEN:
+                    raise EXEC.LiveSafetyError(
+                        "拒绝初始化实盘执行器：live.sandbox=false 时必须同时显式声明 "
+                        f'live.live_confirm="{EXEC.LIVE_CONFIRM_TOKEN}"。'
+                        "为避免误开真金白银实盘，已拦截（未构建任何执行后端）。")
+            broker = _broker_factory.build_weex_broker(self.symbol)
+            if broker is None:
+                return EXEC.PaperExecutor(symbol=self.symbol)
+            # 单笔名义额（USDT）：用于把价格换算成下单数量
+            self._exec_notional_usdt = float(live_cfg.get("notional_usdt", 20.0) or 20.0)
+            return EXEC.build_executor(
+                backend="weex", symbol=self.symbol,
+                order_enabled=live_cfg.get("order_enabled", False),
+                sandbox=live_cfg.get("sandbox", True),
+                live_confirm=live_cfg.get("live_confirm", ""),
+                broker=broker)
+        except EXEC.LiveSafetyError as exc:
+            # 双锁拦截是「预期内的拒绝」：明确记录并抛出，不降级成纸面
+            # （避免用户误以为在跑实盘）。
+            _LOG.error("实盘双锁拦截：%s", exc)
+            raise
+        except Exception as exc:  # noqa: BLE001 - 其它构建失败一律降级纸面
+            _LOG.warning("执行后端构建失败，降级为纸面成交：%s", exc)
+            return EXEC.PaperExecutor(symbol=self.symbol)
+        except Exception as exc:  # noqa: BLE001 - 其它构建失败一律降级纸面
+            _LOG.warning("执行后端构建失败，降级为纸面成交：%s", exc)
+            return EXEC.PaperExecutor(symbol=self.symbol)
 
     # ---------------- 启动 ----------------
     def import_single_checkpoint(self):
@@ -631,9 +686,143 @@ class LiveEngine:
                 traceback.print_exc()
                 self._stop_event.wait(20)
 
+    # ---------------- 交易所对账（K 线收盘前） ----------------
+    def _reconcile_before_decision(self):
+        """AI 决策前，若接了 WEEX 执行器，把交易所真实状态与本地内存仓位对齐。
+
+        只在「执行器真正触达交易所」时运行；纸面成交模式直接返回，零开销。
+        对账逻辑幂等且只读本地状态；拉交易所失败时跳过（绝不误清本地仓位）。
+        发现「本地有仓、交易所已无仓」（外部止损/止盈/手动平仓）时：
+          - 清理本地 position/pending，结束本局（防幽灵仓位、防重复反向开仓）
+          - 记录成交日志 + QQ 通知状态变更
+        """
+        ex = getattr(self, "executor", None)
+        if ex is None or not ex.touches_exchange:
+            return
+        runner = self.runner
+        if runner is None or runner.done:
+            return
+        with self.lock:
+            st = runner.state
+            local: list[EXEC.PositionSnapshot] = []
+            if st.position is not None:
+                side = "long" if st.position.side == "buy" else "short"
+                # qty 仅用于「本地是否持有该方向仓」判定（按 side 维度对账）
+                local.append(EXEC.PositionSnapshot(
+                    symbol=self.symbol, side=side, qty=1.0,
+                    entry=float(st.position.entry)))
+        try:
+            res = ex.reconcile(local)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("对账拉取交易所持仓失败，本次跳过（不清本地仓位）：%s", exc)
+            return
+        if not res.externally_closed:
+            return
+        for gone in res.externally_closed:
+            _LOG.warning("对账：本地 %s/%s 在交易所已不存在（外部止损/手动平仓），清理本地状态",
+                         self.symbol, gone.side)
+            with self.lock:
+                st = runner.state
+                if st.position is not None and \
+                        ("long" if st.position.side == "buy" else "short") == gone.side:
+                    st.position = None
+                    st.pending = None
+                    st.risk = 0.0
+                    runner.done = True
+                    runner._finish(
+                        f"外部平仓（交易所对账：{gone.side} 仓已不在交易所）")
+                self._save_active()
+            # QQ 通知状态变更（失败不影响对账已完成的本地清理）
+            try:
+                notifier = self._qq()
+                if notifier is not None and notifier.enabled:
+                    text = (f"【状态变更】{self.symbol} {self.interval} {gone.side} 仓"
+                            f"在交易所已不存在（外部止损/手动平仓），本地已同步清理，本局结束。")
+                    threading.Thread(target=lambda: notifier.send(text),
+                                     name="qq-reconcile", daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("对账 QQ 通知发送失败：%s", exc)
+
+    # ---------------- 执行后端回调（仅 WEEX 实盘/沙盒模式挂载） ----------------
+    def _exec_log(self, event: dict) -> None:
+        """成交/挂单/平仓日志：追加到 data 目录的 trades.jsonl（只追加，不轮转）。"""
+        try:
+            import json as _json
+            EXEC_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with EXEC_LOG.open("a", encoding="utf-8") as f:
+                f.write(_json.dumps(event, ensure_ascii=False) + "\n")
+        except Exception as exc:  # noqa: BLE001 - 日志失败不能影响交易主流程
+            _LOG.warning("执行日志写入失败：%s", exc)
+
+    def _exec_on_order(self, order, reason: str = "") -> None:
+        """新挂单产生：经执行后端精度对齐后发单，并记录日志。
+
+        sim.engine 的 Order 不含数量（回测按 R 计），实盘下单数量由
+        「单笔名义额 / 入场价」换算，再由执行器的 round_qty 按品种步长对齐。
+        """
+        ex = getattr(self, "executor", None)
+        if ex is None:
+            return
+        entry = float(getattr(order, "entry", 0.0) or 0.0)
+        if entry <= 0:
+            return
+        notional = float(getattr(self, "_exec_notional_usdt", 20.0) or 20.0)
+        raw_qty = notional / entry
+        cid = f"evo-{getattr(self.runner, 'episode_id', 'x')}-{int(time.time() * 1000)}"
+        side = "buy" if order.side == "buy" else "sell"
+        res = ex.place_entry(
+            side=side, qty=raw_qty, kind=str(getattr(order, "kind", "")),
+            entry=entry, stop=float(order.sl),
+            tp1=float(order.tp1), tp2=float(order.tp2), client_id=cid)
+        self._exec_log({
+            "ts": int(time.time()), "event": "entry", "ok": bool(res.ok),
+            "symbol": self.symbol, "side": side, "raw_qty": raw_qty, "qty": res.qty,
+            "notional_usdt": notional, "entry": order.entry, "sl": order.sl,
+            "tp1": order.tp1, "tp2": order.tp2, "client_id": cid,
+            "order_id": res.order_id, "reason": reason[:200],
+            "err": "" if res.ok else res.reason,
+        })
+        # 开仓成功后立即挂保护止损（数量向上取整，价格已对齐）
+        if res.ok and res.qty > 0:
+            sres = ex.place_stop(position_side="long" if side == "buy" else "short",
+                                 qty=res.qty, trigger=float(order.sl),
+                                 client_id=f"{cid}-sl")
+            self._exec_log({
+                "ts": int(time.time()), "event": "stop", "ok": bool(sres.ok),
+                "symbol": self.symbol, "qty": sres.qty, "trigger": sres.price,
+                "client_id": f"{cid}-sl", "order_id": sres.order_id,
+                "err": "" if sres.ok else sres.reason,
+            })
+
+    def _exec_on_exit(self, outcome: str, exit_px) -> None:
+        """本局结束：若本地仍持有仓位，市价平仓（reduceOnly），并记录日志。
+
+        平仓数量以「入场名义额/入场价」为基准向上取整，确保平干净。
+        """
+        ex = getattr(self, "executor", None)
+        st = getattr(self.runner, "state", None)
+        if ex is None or st is None or st.position is None:
+            return
+        pos = st.position
+        entry = float(getattr(pos, "entry", 0.0) or 0.0)
+        notional = float(getattr(self, "_exec_notional_usdt", 20.0) or 20.0)
+        raw_qty = (notional / entry) if entry > 0 else 0.0
+        side = "long" if pos.side == "buy" else "short"
+        cid = f"evo-{getattr(self.runner, 'episode_id', 'x')}-close-{int(time.time() * 1000)}"
+        res = ex.close_position(position_side=side, qty=raw_qty, client_id=cid)
+        self._exec_log({
+            "ts": int(time.time()), "event": "exit", "ok": bool(res.ok),
+            "symbol": self.symbol, "side": side, "raw_qty": raw_qty, "qty": res.qty,
+            "outcome": outcome, "exit_px": exit_px, "client_id": cid,
+            "order_id": res.order_id, "err": "" if res.ok else res.reason,
+        })
+
     def _worker_step(self):
         if self.m15 is None or self.switch_req:
             return 1
+        # 每根 K 线收盘、AI 决策前：若接了 WEEX 执行器，先对账交易所真实状态，
+        # 防止「幽灵仓位」（本地有仓、交易所已被止损/手动平掉）或重复反向开仓。
+        self._reconcile_before_decision()
         if getattr(self, '_save_failed', False):
             with self.lock:
                 self._save_active()
@@ -802,6 +991,11 @@ class LiveEngine:
         self.ai.market_provider = self._market_context
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
+        # 接入执行后端（仅当真正触达交易所时才挂回调；纸面模式保持 None）
+        ex = getattr(self, "executor", None)
+        if ex is not None and ex.touches_exchange:
+            self.runner.on_order = self._exec_on_order
+            self.runner.on_exit = self._exec_on_exit
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
