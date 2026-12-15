@@ -293,9 +293,6 @@ class LiveEngine:
         except Exception as exc:  # noqa: BLE001 - 其它构建失败一律降级纸面
             _LOG.warning("执行后端构建失败，降级为纸面成交：%s", exc)
             return EXEC.PaperExecutor(symbol=self.symbol)
-        except Exception as exc:  # noqa: BLE001 - 其它构建失败一律降级纸面
-            _LOG.warning("执行后端构建失败，降级为纸面成交：%s", exc)
-            return EXEC.PaperExecutor(symbol=self.symbol)
 
     # ---------------- 启动 ----------------
     def import_single_checkpoint(self):
