@@ -54,6 +54,8 @@ REASON_LABELS = {
     "unknown": "未识别",
     "close_all": "全平",
     "close_slot": "槽位平仓",
+    "tp": "策略止盈",
+    "tp_partial": "策略止盈减仓",
 }
 
 SOURCE_LABELS = {
@@ -229,8 +231,10 @@ def build_close(
     # 推断平仓原因：止盈清仓时 rec 已写 close_reason，直接用；否则只能看
     # 最后已知价与止损价的关系（exit 贴着 stop = 止损被打掉）。
     close_reason = str(rec.get("close_reason") or "")
-    if close_reason in ("tp", "tp_r"):
-        reason = "manual"   # close_label 映射为「策略自动平仓」
+    if close_reason in ("tp", "tp_r", "tp_partial"):
+        # 止盈/动态止盈：不再覆盖成 manual，保留 tp/tp_partial，
+        # close_label() 依据 source=take_profit* 输出「策略止盈/减仓」。
+        reason = close_reason if close_reason != "tp_r" else "tp"
     elif close_reason in ("stop", "manual"):
         reason = close_reason
     else:
