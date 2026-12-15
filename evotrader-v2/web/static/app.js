@@ -1113,7 +1113,7 @@
         <div class="set-row"><label>在线兜底 URL</label>
           <input class="txt w" id="setFbBase" placeholder="留空=不启用兜底" value="${esc(FB.base)}"></div>
         <div class="set-row"><label>兜底模型名</label>
-          <input class="txt w" id="setFbModel" placeholder="如 deepseek-chat" value="${esc(FB.model)}"></div>
+          <input class="txt w" id="setFbModel" placeholder="如 deepseek-v4.1-flash" value="${esc(FB.model)}"></div>
         <div class="set-row"><label>兜底 Key</label>
           <input class="txt w" id="setFbKey" type="password" autocomplete="off"
                  placeholder="${FB.has_key ? esc(FB.key_mask) + "（留空=不改）" : "填入兜底 Key"}"></div>

@@ -30,6 +30,132 @@ FALLBACK_SLOW_SEC: float = 60.0     # 主链路超过该秒数仍未出正文 �
 FALLBACK_ENABLED: bool = False
 
 
+# ---------------------------------------------------------------------------
+# 本地端点熔断器（Circuit Breaker）
+# 目标：本地/局域网大模型（192.168.1.x / localhost）离线或长时间超时导致的
+# 调用延迟。连续 2 次失败/超时 → 熔断（open，冷却 600s）；冷却期内所有请求
+# 跳过本地端点，毫秒级直切在线 Fallback；冷却到期放一次半开（Half-Open）探测，
+# 成功则恢复本地优先，失败则重新进入冷却。
+# ---------------------------------------------------------------------------
+LOCAL_CIRCUIT_FAIL_THRESHOLD: int = 2      # 连续失败/超时次数 → 熔断
+LOCAL_CIRCUIT_COOLDOWN_SEC: float = 600.0  # 熔断冷却期（秒）
+
+
+class _LocalCircuitBreaker:
+    """进程级本地端点熔断状态。线程安全。"""
+
+    def __init__(self, *, fail_threshold: int = LOCAL_CIRCUIT_FAIL_THRESHOLD,
+                 cooldown_sec: float = LOCAL_CIRCUIT_COOLDOWN_SEC,
+                 clock=time.time):
+        self.fail_threshold = max(1, int(fail_threshold))
+        self.cooldown_sec = float(cooldown_sec)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._open_until = 0.0          # 0 = 未熔断；>now = 冷却中
+        self._half_open = False         # 冷却到期，放行一次探测
+        self._last_failure_ts = 0.0
+        self._last_error = ""
+
+    def allows(self) -> bool:
+        """是否允许请求本地端点。
+
+        三态：
+          - 正常（_open_until<=0）：放行；
+          - 冷却中（now<open_until）：拒绝，直切在线 Fallback；
+          - 冷却到期且尚无探测在途：放行**一次**半开探测，其余并发请求继续拒绝，
+            直到这次探测的结果由 record_success/record_failure 裁决。
+        """
+        now = self._clock()
+        with self._lock:
+            if self._open_until <= 0:
+                return True
+            if now < self._open_until:
+                return False
+            if not self._half_open:
+                self._half_open = True
+                return True
+            return False
+
+    def record_success(self) -> None:
+        """本地请求成功：重置连续失败；若处于半开，则闭合恢复本地优先。"""
+        with self._lock:
+            self._consecutive_failures = 0
+            self._open_until = 0.0
+            self._half_open = False
+            self._last_error = ""
+
+    def record_failure(self, error: str = "") -> None:
+        """本地请求失败/超时：累计；达阈值则熔断（半开探测失败会重新进入冷却）。"""
+        now = self._clock()
+        with self._lock:
+            self._consecutive_failures += 1
+            self._last_failure_ts = now
+            self._last_error = str(error)[:300]
+            if self._consecutive_failures >= self.fail_threshold:
+                self._open_until = now + self.cooldown_sec
+                self._half_open = False
+                logger.warning(
+                    "本地 LLM 端点连续 %d 次失败，熔断 %ds（%s）",
+                    self._consecutive_failures, int(self.cooldown_sec), self._last_error)
+
+    def half_open_probe_in_flight(self) -> bool:
+        """冷却到期后是否已放行一次半开探测（仅一次，结果未裁决前）。"""
+        with self._lock:
+            return self._half_open
+
+    def status(self) -> dict:
+        """当前状态：is_open + 剩余冷却秒数 + 连续失败数。"""
+        now = self._clock()
+        with self._lock:
+            if self._open_until > 0 and now < self._open_until:
+                is_open = True
+                remaining = int(self._open_until - now)
+            else:
+                is_open = False
+                remaining = 0
+            return {
+                "local_circuit_open": is_open,
+                "remaining_sec": remaining,
+                "consecutive_failures": self._consecutive_failures,
+                "cooldown_sec": int(self.cooldown_sec),
+                "last_error": self._last_error,
+            }
+
+
+# 模块级熔断器实例（进程内共享）。
+_LOCAL_CIRCUIT = _LocalCircuitBreaker()
+
+
+def _circuit_allows_local() -> bool:
+    """是否允许尝试本地端点（熔断冷却中禁止；仅对本地端点生效）。"""
+    if not _is_local_endpoint(_base()):
+        return True
+    return _LOCAL_CIRCUIT.allows()
+
+
+def _circuit_record_success() -> None:
+    if not _is_local_endpoint(_base()):
+        return
+    _LOCAL_CIRCUIT.record_success()
+
+
+def _circuit_record_failure(error: str = "") -> None:
+    if not _is_local_endpoint(_base()):
+        return
+    _LOCAL_CIRCUIT.record_failure(error)
+
+
+def circuit_status() -> dict:
+    """熔断状态回显，供 /api/config 与 /evolve 控制台展示。"""
+    return _LOCAL_CIRCUIT.status()
+
+
+def reset_circuit_for_tests() -> None:
+    """测试专用：重置熔断器到初始闭合状态。"""
+    _LOCAL_CIRCUIT.record_success()
+
+
 def _load_overrides() -> None:
     """启动时从本地文件载入用户填的 base/model/key 与在线兜底 fallback。"""
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
@@ -145,6 +271,8 @@ def model_config() -> dict:
         "has_key": bool(key),
         "is_custom": bool(OVERRIDE_BASE or OVERRIDE_MODEL or OVERRIDE_KEY),
         "fallback": fallback_config(),
+        # 本地端点熔断状态（供 /evolve 控制台直观查看）
+        "circuit": circuit_status(),
     }
 
 
@@ -155,6 +283,31 @@ def _base() -> str:
 def _model() -> str:
     default = _LEGACY_MODEL if _base().rstrip("/") == _LEGACY_BASE.rstrip("/") else MODEL
     return OVERRIDE_MODEL or default
+
+
+# 快慢模型分级：fast/reasoning 任务级别 → 模型名。空串=用主模型 _model()。
+FAST_MODEL: str = ""
+REASONING_MODEL: str = ""
+
+
+def set_tier_models(fast: str = "", reasoning: str = "") -> None:
+    """设置 fast/reasoning 分级模型名。
+
+    传入非空串设置对应槽位；传空串表示「清除该槽位」，回退主模型 _model()。
+    """
+    global FAST_MODEL, REASONING_MODEL
+    FAST_MODEL = fast.strip() if fast is not None else ""
+    REASONING_MODEL = reasoning.strip() if reasoning is not None else ""
+
+
+def resolve_model(tier: str = "") -> str:
+    """按任务级别解析模型名：fast/reasoning；未指定则回退主模型 _model()。"""
+    t = str(tier or "").lower()
+    if t == "fast" and FAST_MODEL:
+        return FAST_MODEL
+    if t == "reasoning" and REASONING_MODEL:
+        return REASONING_MODEL
+    return _model()
 
 
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
@@ -353,10 +506,13 @@ def _stream_chat(payload, base, sink, diagnostics=None, timeout: float = 180):
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
          retries: int = 3, *, diagnostics: dict | None = None,
-         candidate_parser=None) -> tuple[str, dict]:
-    """发一次对话，返回 (正文文本, usage)。失败按状态码重试。"""
+         candidate_parser=None, tier: str = "") -> tuple[str, dict]:
+    """发一次对话，返回 (正文文本, usage)。失败按状态码重试。
+
+    tier: "fast"（高频逐棒，低延迟）或 "reasoning"（深度推理）；空=用主模型。
+    """
     payload = {
-        "model": _model(),
+        "model": resolve_model(tier),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -401,6 +557,14 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
     headers = _auth_headers(base)
     last = None
     _timeout = _primary_timeout()
+    # 本地端点熔断：冷却期内直接跳过本地，毫秒级切在线 Fallback。
+    _local_allowed = _circuit_allows_local()
+    if not _local_allowed:
+        logger.info("本地 LLM 端点熔断中，跳过本地直切在线 Fallback")
+        _recovered = _post_fallback(payload, diagnostics)
+        if _recovered is not None:
+            return _recovered
+        raise RuntimeError("本地 LLM 端点熔断中且在线 Fallback 不可用")
     for attempt in range(retries):
         try:
             r = httpx.post(f"{base}/chat/completions", headers=headers,
@@ -414,14 +578,17 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
                     diagnostics.update(finish_reason=choice.get("finish_reason"), termination="response",
                                        reasoning_chars=len(message.get("reasoning_content") or ""),
                                        content_chars=len(content))
+                _circuit_record_success()
                 return content, d.get("usage", {})
             last = f"HTTP {r.status_code}: {r.text[:200]}"
             if r.status_code in (429, 524, 500, 502, 503):
                 time.sleep(2 * (attempt + 1))
                 continue
+            _circuit_record_failure(last)
             raise RuntimeError(last)
         except httpx.RequestError as e:
             last = f"网络错误: {e}"
+            _circuit_record_failure(last)
             if FALLBACK_ENABLED:
                 break          # 本地端点慢/不通：不再傻等重试，直接切在线兜底
             time.sleep(2 * (attempt + 1))
@@ -439,13 +606,14 @@ STREAM_SINK = None
 def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 temperature: float = 0.3, reasoning_effort: str = "low",
                 on_piece=None, *, diagnostics: dict | None = None,
-                candidate_parser=None) -> tuple[str, dict]:
+                candidate_parser=None, tier: str = "") -> tuple[str, dict]:
     """流式对话：边收边把片段喂给 on_piece(piece, kind)。返回 (正文, usage)。
-    正文只取 content（思考只用于展示）。失败抛异常由上层兜底。"""
+    正文只取 content（思考只用于展示）。失败抛异常由上层兜底。
+    tier: "fast"（高频逐棒）或 "reasoning"（深推理）；空=主模型。"""
     import json as _json
     sink = on_piece or STREAM_SINK
     payload = {
-        "model": _model(),
+        "model": resolve_model(tier),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
         "reasoning_effort": reasoning_effort, "stream": True,
@@ -509,6 +677,15 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     content, usage = [], {}
     diag = diagnostics if diagnostics is not None else {}
     diag.update(finish_reason=None, reasoning_chars=0, content_chars=0, termination="error")
+    # 本地端点熔断：冷却期内跳过本地，直接在线 Fallback。
+    if not _circuit_allows_local():
+        logger.info("本地 LLM 端点熔断中（流式），跳过本地直切在线 Fallback")
+        _recovered = _stream_fallback(payload, sink, diagnostics)
+        if _recovered is not None:
+            return _recovered
+        if "".join(content).strip():
+            return "".join(content), usage
+        raise RuntimeError("本地 LLM 端点熔断中且在线 Fallback 不可用")
     # 配置了在线兜底时，主链路「静默超过 slow_sec 没有任何新数据」即判定为慢并切换。
     _read = _stream_primary_timeout()
     _timeout = httpx.Timeout(_read, connect=min(_read, 15.0), write=30.0, pool=15.0)
@@ -556,12 +733,14 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     except Exception as primary_error:
         # 本地模型慢（静默超时）/出错 → 自动切换在线兜底。
         logger.warning("主链路中断：%s", str(primary_error)[:150])
+        _circuit_record_failure(str(primary_error))
         recovered = _stream_fallback(payload, sink, diagnostics)
         if recovered is not None:
             return recovered
         if "".join(content).strip():
             return "".join(content), usage      # 已收到部分正文，先用着
         raise
+    _circuit_record_success()
     return "".join(content), usage
 
 

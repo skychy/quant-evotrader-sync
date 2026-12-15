@@ -51,7 +51,11 @@ class LLMCfg:
     """
     enabled: bool = False
     base_url: str = ""            # 例：http://127.0.0.1:11434/v1
-    model: str = ""               # 例：qwen2.5:14b
+    model: str = ""               # 例：qwen2.5:14b（兼容旧单模型配置）
+    # 快慢模型分级：fast=高频逐棒实时推演（低延迟）；reasoning=盘后复盘/基因变异（深推理）。
+    # 未单独指定时回退到 model（向后兼容旧配置）。
+    fast_model: str = ""          # 例：deepseek-v4.1-flash
+    reasoning_model: str = ""     # 例：deepseek-v4.1
     api_key_env: str = "EVOLVE_LLM_API_KEY"
     timeout_sec: int = 60
     # Qwen3 等思考模型会先消耗 reasoning token；1200 时实测会只输出思考、
@@ -60,6 +64,15 @@ class LLMCfg:
     temperature: float = 0.8
     generate_per_round: int = 2   # 每代最多让 LLM 贡献几个候选基因
     fallback: LLMProviderCfg | None = None
+
+    def resolve_model(self, tier: str) -> str:
+        """按任务级别解析模型名：fast/reasoning；未单独指定则回退到 model。"""
+        t = str(tier or "").lower()
+        if t == "fast" and self.fast_model:
+            return self.fast_model
+        if t == "reasoning" and self.reasoning_model:
+            return self.reasoning_model
+        return self.model
 
     def primary_provider(self) -> LLMProviderCfg:
         """把旧版顶层字段投影成统一的 provider 结构。"""

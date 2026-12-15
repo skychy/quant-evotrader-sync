@@ -37,6 +37,8 @@ class AIDecider:
 
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
+        # fast 槽位：高频逐棒实时推演，追求低延迟（tier="fast"）。
+        options["tier"] = "fast"
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
             # 由 _begin_turn/_end_turn 控制段边界；这里只在重试时插一个分隔标记。

@@ -120,7 +120,9 @@ class EvolutionEngine:
                 try:
                     providers.append((primary.name, LLMClient(
                         primary.base_url, primary.model, api_key=key,
-                        timeout_sec=primary.timeout_sec)))
+                        timeout_sec=primary.timeout_sec,
+                        fast_model=self.cfg.llm.resolve_model("fast"),
+                        reasoning_model=self.cfg.llm.resolve_model("reasoning"))))
                 except LLMError as exc:
                     self.last_error = str(exc)
             fb = self.cfg.llm.fallback

@@ -118,7 +118,8 @@ class StrategyAdvisor:
         try:
             data = self.client.chat_json(SYSTEM_PROMPT, user,
                                          max_tokens=self.max_tokens,
-                                         temperature=self.temperature)
+                                         temperature=self.temperature,
+                                         tier="reasoning")
         except LLMError as exc:
             self.last_error = str(exc)[:300]
             log.warning("LLM 建议失败（回退随机算子）：%s", self.last_error)

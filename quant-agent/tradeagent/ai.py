@@ -51,8 +51,8 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "label": "DeepSeek 深度求索",
         "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "model": "deepseek-v4.1",
+        "models": ["deepseek-v4.1", "deepseek-v4.1-flash"],
         "key_url": "https://platform.deepseek.com/api_keys",
     },
     "qwen": {

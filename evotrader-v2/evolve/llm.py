@@ -27,14 +27,26 @@ class LLMError(RuntimeError):
 
 class LLMClient:
     def __init__(self, base_url: str, model: str, api_key: str = "",
-                 timeout_sec: float = 60.0, retries: int = 2):
+                 timeout_sec: float = 60.0, retries: int = 2,
+                 fast_model: str = "", reasoning_model: str = ""):
         if not base_url or not model:
             raise LLMError("LLM 未配置：需要 base_url 与 model")
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.fast_model = fast_model or model
+        self.reasoning_model = reasoning_model or model
         self.api_key = api_key
         self.timeout_sec = float(timeout_sec)
         self.retries = max(0, int(retries))
+
+    def resolve_model(self, tier: str = "") -> str:
+        """按任务级别解析模型名：fast/reasoning；空=主模型。"""
+        t = str(tier or "").lower()
+        if t == "fast":
+            return self.fast_model
+        if t == "reasoning":
+            return self.reasoning_model
+        return self.model
 
     def _headers(self) -> dict:
         headers = {"Content-Type": "application/json"}
@@ -43,10 +55,10 @@ class LLMClient:
         return headers
 
     def chat(self, system: str, user: str, *, max_tokens: int = 1200,
-             temperature: float = 0.8) -> str:
+             temperature: float = 0.8, tier: str = "") -> str:
         """返回助手消息正文。网络错误与 5xx 重试，4xx 直接抛。"""
         payload = {
-            "model": self.model,
+            "model": self.resolve_model(tier),
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -87,10 +99,10 @@ class LLMClient:
         raise LLMError(last or "调用失败")
 
     def chat_json(self, system: str, user: str, *, max_tokens: int = 1200,
-                  temperature: float = 0.8) -> dict | list:
+                  temperature: float = 0.8, tier: str = "") -> dict | list:
         """要求模型输出 JSON；容忍 Markdown 代码块包裹与尾部截断。"""
         text = self.chat(system, user, max_tokens=max_tokens,
-                         temperature=temperature)
+                         temperature=temperature, tier=tier)
         return extract_json(text)
 
     def test_connection(self) -> dict:
