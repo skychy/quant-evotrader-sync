@@ -69,8 +69,30 @@
 
 ---
 
-## 7. Git 基线
+## 7. Git 基线与自动同步
 
-- 本仓库在 `work/handover/`，首次快照提交 `a7a1728`（pre-refactor）。
+- 本仓库在 `work/handover/`，主分支 `main`，远程 `origin` = `https://github.com/skychy/quant-evotrader-sync.git`。
 - `.gitignore` 已排除 `__pycache__/`、`.env*`（保留 `.env.template`）、`*.parquet`、
-  `*.log`、`*.jsonl`、`data/`、`*.bak`、`*.png` 等运行产物与大数据。
+  `*.db`、`*.log`、`*.jsonl`、`*.pkl`、`data/`、`*.bak`、`*.png` 等运行产物与大数据。
+- **提交后自动推送**：`.git/hooks/post-commit` 会在每次 `git commit` 后自动执行
+  `git push origin main`。若推送失败仅打印提示，不阻断本地提交。
+
+### 推送纪律（强制）
+
+**每次完成代码修改并提交后，必须确认已自动推送至 `origin/main`**，并在汇报末尾附上最新的
+GitHub commit 链接，格式：
+
+```
+https://github.com/skychy/quant-evotrader-sync/commit/<commit_hash>
+```
+
+推送前自检：`git status` 干净、`git rev-parse HEAD` 与 `git rev-parse origin/main` 一致。
+若钩子未生效，手动执行 `git push origin main` 后再汇报。
+
+### 敏感信息红线（已执行一次历史重写）
+
+- 源码**不得内嵌任何真实凭据**：凭据只走环境变量或本机文件（如
+  `PA_RESERVE_CREDENTIAL` / `~/.pa_agent/reserve.key`）。
+- 文档与配置中的内网地址一律使用示例段（`192.168.1.10` / `192.168.1.20` / `192.168.1.30`），
+  不得写入真实主机 IP。
+- 新增文件提交前，务必确认未被 `.gitignore` 应排除却误纳入（尤其 `.env`、`*.db`、`data/`）。
