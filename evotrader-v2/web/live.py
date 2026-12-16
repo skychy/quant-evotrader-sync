@@ -284,7 +284,9 @@ class LiveEngine:
                 order_enabled=live_cfg.get("order_enabled", False),
                 sandbox=live_cfg.get("sandbox", True),
                 live_confirm=live_cfg.get("live_confirm", ""),
-                broker=broker)
+                broker=broker,
+                risk_per_trade_usdt=live_cfg.get("risk_per_trade_usdt", 0.0),
+                max_notional_usdt=live_cfg.get("max_notional_usdt", 0.0))
         except EXEC.LiveSafetyError as exc:
             # 双锁拦截是「预期内的拒绝」：明确记录并抛出，不降级成纸面
             # （避免用户误以为在跑实盘）。

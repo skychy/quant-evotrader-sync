@@ -27,9 +27,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import dnsfix
+from . import hardrisk
 from .config import ExchangeCfg
 
 log = logging.getLogger(__name__)
+
+# 走这些路径且是 POST/DELETE 的请求视为「会改变仓位」的写操作。
+_ORDER_PATHS = ("/capi/v3/order", "/capi/v3/algoOrder")
+_LEVERAGE_PATHS = ("/capi/v3/account/leverage",)
 
 TRANSIENT = "TRANSIENT"
 RATE_LIMITED = "RATE_LIMITED"
@@ -322,6 +327,113 @@ class Broker:
 
     source = "live"
 
+    #: 底层硬风控护栏。None = 未挂载（旧调用方零影响）。
+    #: 挂载后所有写操作（下单/设杠杆）都会先过 ``check_order``，不可绕过。
+    risk_guard: "hardrisk.HardRiskGuard | None" = None
+    #: 最近一次标记价缓存（硬风控估算名义额用，避免额外网络请求）
+    _mark_cache: float = 0.0
+    #: 下一笔下单的显式名义额（单次有效）
+    _pending_notional_hint: float | None = None
+
+    def attach_guard(self, guard: "hardrisk.HardRiskGuard | None") -> None:
+        """挂载/卸载底层硬风控护栏。"""
+        self.risk_guard = guard
+        if guard is not None:
+            log.info("已挂载底层硬风控护栏：名义额上限=%s 杠杆上限=%s 日回撤熔断=%s",
+                     guard.max_notional_usdt, guard.max_leverage,
+                     guard.max_daily_drawdown)
+
+    def set_notional_hint(self, notional: float | None) -> None:
+        """给下一笔下单显式指定名义额（qty 无法直接换算时用）。单次有效。"""
+        self._pending_notional_hint = (None if notional is None
+                                       else abs(float(notional)))
+
+    def _guard_notional(self, qty: float) -> float | None:
+        """估算订单名义额。优先用显式 hint；否则用缓存的标记价。
+
+        都拿不到返回 None，由护栏按「失败即拒绝」处理（绝不放行）。
+        """
+        hint = getattr(self, "_pending_notional_hint", None)
+        if hint is not None:
+            self._pending_notional_hint = None      # 单次有效
+            return abs(float(hint))
+        px = float(getattr(self, "_mark_cache", 0.0) or 0.0)
+        q = abs(float(qty or 0))
+        if q <= 0 or px <= 0:
+            return None
+        return q * px
+
+    def _guard_check(self, method: str, path: str, body: dict | None) -> None:
+        """底层硬风控：写操作发单前强制校验（唯一漏斗，不可绕过）。
+
+        只校验「会改变仓位/杠杆」的写操作，读请求零开销。
+        reduceOnly 平仓单只受熔断标志约束（熔断后仍必须能平仓）。
+        """
+        guard = self.risk_guard
+        if guard is None:
+            return
+        if str(method or "").upper() not in ("POST", "DELETE"):
+            return
+        body = body if isinstance(body, dict) else {}
+        p = str(path or "")
+        if p in _LEVERAGE_PATHS:
+            raw = (body.get("isolatedLongLeverage") or body.get("leverage")
+                   or body.get("isolatedShortLeverage") or 0)
+            try:
+                guard.check_leverage(int(float(raw)))
+            except (TypeError, ValueError):
+                guard.check_leverage(0)
+            return
+        if p not in _ORDER_PATHS:
+            return
+        reduce_only = bool(body.get("reduceOnly"))
+        try:
+            qty = abs(float(body.get("quantity") or 0))
+        except (TypeError, ValueError):
+            qty = 0.0
+        guard.check_order(notional=self._guard_notional(qty),
+                          reduce_only=reduce_only)
+
+    def _dns_report(self, host: str, ok: bool) -> None:
+        """把真实连接结果反馈给 DNS 池（跨请求自愈）。
+
+        host 为实际请求域名；只有走种子直连（dns_active）时才反馈，
+        代理/系统解析不适用。失败会把「最近解析到的 IP」降权，
+        下次请求自动换到池内下一个健康节点。
+        """
+        if not self.dns_active:
+            return
+        try:
+            from . import dnsfix
+            dnsfix.note_result(str(host or ""), ok)
+        except Exception:  # noqa: BLE001 - DNS 反馈失败绝不影响交易主流程
+            pass
+
+    def guard_update_equity(self, equity: float | None = None) -> dict:
+        """采样权益 → 判定日内回撤 → 触发则立即全平 + 通知。
+
+        返回护栏状态字典，额外带 ``just_tripped`` / ``flatten``。
+        上层（engine 轮询 / evotrader 对账循环）应定期调用；
+        一旦 ``tripped``，后续新开仓会被 ``_guard_check`` 直接拒绝。
+        """
+        guard = self.risk_guard
+        if guard is None:
+            return {"enabled": False}
+        if equity is None:
+            try:
+                equity = float(self.equity())
+            except Exception as exc:  # noqa: BLE001 - 取不到权益不误判熔断
+                log.warning("硬风控：权益采样失败，本次跳过回撤判定：%s", exc)
+                return {**guard.status(), "enabled": True, "just_tripped": False}
+        res = guard.update_equity(equity)
+        out = {**guard.status(), "enabled": True,
+               "just_tripped": bool(res.get("just_tripped"))}
+        if res.get("just_tripped"):
+            # 熔断即刻全平 + 通知（护栏已锁定，新开仓已被 _guard_check 拦下）
+            out["flatten"] = guard.trip_and_flatten(
+                self, reason=str(guard.status().get("reason") or "日内回撤熔断"))
+        return out
+
     @property
     def venue(self) -> str:
         return str(getattr(getattr(self, "cfg", None), "id", "unknown"))
@@ -402,6 +514,30 @@ class Broker:
 
     def close_position(self, symbol: str) -> dict:
         raise NotImplementedError
+
+    def close_all(self) -> dict:
+        """全平：遍历交易所真实持仓逐个市价平掉。
+
+        熔断自动全平、人工「全平」按钮都走这里。逐个尝试，
+        单个失败不阻断其余（能平一个是一个），返回明细供上层记账/告警。
+        """
+        closed: list[str] = []
+        failed: list[dict] = []
+        try:
+            rows = list(self.positions() or [])
+        except Exception as exc:  # noqa: BLE001 - 拉不到持仓时明确报错给上层
+            raise BrokerError(TRANSIENT, f"全平前拉取持仓失败：{exc}") from exc
+        for p in rows:
+            sym = getattr(p, "symbol", "") or ""
+            if not sym:
+                continue
+            try:
+                self.close_position(sym)
+                closed.append(sym)
+            except Exception as exc:  # noqa: BLE001 - 记录后继续平其余
+                failed.append({"symbol": sym, "error": str(exc)[:200]})
+                log.error("全平 %s 失败：%s", sym, exc)
+        return {"closed": closed, "failed": failed, "total": len(rows)}
 
     def symbol_meta(self, symbol: str) -> dict:
         """只读合约元数据 + 资产类别分类（P0 仅识别，不下单）。
@@ -1079,6 +1215,8 @@ class WeexBroker(Broker):
     ):
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
         body_str = json.dumps(body, separators=(",", ":"), ensure_ascii=False) if body else ""
+        # ---- 底层硬风控：写操作发单前强制校验（唯一漏斗，不可绕过）----
+        self._guard_check(method, path, body)
         ts = str(int(time.time() * 1000))
         prehash = f"{ts}{method.upper()}{path}{query}{body_str}"
         sign = base64.b64encode(
@@ -1095,6 +1233,8 @@ class WeexBroker(Broker):
         url = f"{(base or self.base).rstrip('/')}{path}{query}"
         data = body_str.encode() if body_str else None
         is_mutation = method.upper() in ("POST", "DELETE")
+        # DNS 自愈归因用的 host：与本请求实际目标一致（含 base 覆盖）
+        host_of_url = _host_of(url)
         try:
             payload = self._send(
                 url, data, headers, method.upper(), is_mutation,
@@ -1109,6 +1249,7 @@ class WeexBroker(Broker):
                 raise BrokerError(TRANSIENT, f"HTTP {code} {detail}", detail, http=code) from exc
             raise BrokerError(PERMANENT, _explain_http(code, detail), detail, http=code) from exc
         except TimeoutError as exc:
+            self._dns_report(host_of_url, False)
             raise BrokerError(
                 AMBIGUOUS if is_mutation else TRANSIENT,
                 f"请求超时（{self.proxy or '直连'}）。直连走的是 config.yaml 里的 DNS 种子，"
@@ -1116,6 +1257,7 @@ class WeexBroker(Broker):
                 str(exc),
             ) from exc
         except urllib.error.URLError as exc:
+            self._dns_report(host_of_url, False)
             raise BrokerError(
                 TRANSIENT, f"网络错误（{self.proxy or '直连'}）：{exc}", str(exc)
             ) from exc
@@ -1127,6 +1269,7 @@ class WeexBroker(Broker):
             #
             # 对写操作这是 AMBIGUOUS：请求可能已经到达服务端并生效，
             # 必须交给上层用 clientOrderId 查单，绝不能重发。
+            self._dns_report(host_of_url, False)
             raise BrokerError(
                 AMBIGUOUS if is_mutation else TRANSIENT,
                 f"连接中断（{self.proxy or '直连'}）：{type(exc).__name__}",
@@ -1189,9 +1332,13 @@ class WeexBroker(Broker):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with self._opener(url).open(req, timeout=timeout) as resp:
+                    # 连接成功：把最近解析到的 IP 记为健康（跨请求自愈）
+                    self._dns_report(_host_of(url), True)
                     return json.loads(resp.read().decode() or "{}")
             except urllib.error.HTTPError:
-                raise                      # 服务端明确回了状态码，重试没有意义
+                # 服务端明确回了状态码：说明连接层面是通的，也反馈健康
+                self._dns_report(_host_of(url), True)
+                raise
             except (TimeoutError, urllib.error.URLError, OSError) as exc:
                 last = exc
                 if i + 1 < attempts:
@@ -1606,7 +1753,16 @@ class WeexBroker(Broker):
                     margin_mode="cross" if "cross" in mode_raw else "isolated",
                 )
             )
+        # 缓存最近一次标记价：底层硬风控按 qty × 标记价估算名义额（不发额外请求）
+        for _p in out:
+            if _p.mark and _p.mark > 0:
+                self._mark_cache = float(_p.mark)
+                break
         return out
+
+    def close_all(self) -> dict:
+        """全平（WeexBroker 专用实现，带 clientOrderId 与逐仓容错）。"""
+        return Broker.close_all(self)
 
     def open_orders(self, symbol: str) -> list[dict]:
         """当前未成交挂单 = 普通挂单 + 条件单。
@@ -1997,11 +2153,32 @@ class WeexBroker(Broker):
             raise BrokerError(PERMANENT, "行情解析失败", data)
         for key in ("markPrice", "indexPrice", "lastPrice", "last"):
             if item.get(key) is not None:
-                return float(item[key])
+                px = float(item[key])
+                # 顺带刷新硬风控的名义额估算基准（零额外请求）
+                if px > 0:
+                    self._mark_cache = px
+                return px
         raise BrokerError(PERMANENT, "行情里没有可用价格", data)
 
 
-def build_broker(cfg: ExchangeCfg) -> Broker:
-    if cfg.id.lower() == "weex":
-        return WeexBroker(cfg)
-    return CcxtBroker(cfg)
+def build_broker(cfg: ExchangeCfg, *, risk_cfg: Any = None,
+                 state_path: str | Path | None = None,
+                 notifier: Any = None) -> Broker:
+    """构建 broker 并挂载底层硬风控护栏。
+
+    ``risk_cfg`` 传控制台的 ``RiskCfg`` 时，按其中的
+    ``max_notional_usdt`` / ``max_leverage`` / ``max_daily_drawdown`` /
+    ``max_daily_drawdown_usdt`` 挂载 ``HardRiskGuard``；``hard_risk_enabled=False``
+    时不挂载（保留给联调场景）。
+
+    不传 ``risk_cfg`` 时**不挂载**（保持旧行为，避免测试/工具链意外被拦）。
+    """
+    b = WeexBroker(cfg) if cfg.id.lower() == "weex" else CcxtBroker(cfg)
+    if risk_cfg is not None and bool(getattr(risk_cfg, "hard_risk_enabled", True)):
+        try:
+            guard = hardrisk.guard_from_config(
+                risk_cfg, state_path=state_path, notifier=notifier)
+            b.attach_guard(guard)
+        except Exception as exc:  # noqa: BLE001 - 护栏构建失败不阻断 broker 可用性
+            log.error("底层硬风控护栏挂载失败（本次下单不受硬校验保护）：%s", exc)
+    return b

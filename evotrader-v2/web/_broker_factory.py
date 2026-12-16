@@ -91,6 +91,10 @@ def _normalize_live(live: dict) -> dict:
         "live_confirm": str(live.get("live_confirm", "") or ""),
         "notional_usdt": float(live.get("notional_usdt", 20.0) or 20.0),
         "leverage": int(live.get("leverage", 5) or 5),
+        # 等风险仓位：>0 时按「风险额/止损距离」定仓；0=沿用固定名义额
+        "risk_per_trade_usdt": float(live.get("risk_per_trade_usdt", 0.0) or 0.0),
+        # 单笔最大名义额上限（USDT）；0=由底层硬风控兜底
+        "max_notional_usdt": float(live.get("max_notional_usdt", 0.0) or 0.0),
     }
 
 

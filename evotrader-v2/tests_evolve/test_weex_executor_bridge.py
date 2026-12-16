@@ -301,5 +301,62 @@ class TestLiveEngineDoubleLockOrdering(unittest.TestCase):
         self.assertIsInstance(ex, EX.PaperExecutor)
 
 
+class TestRiskBasedSizing(unittest.TestCase):
+    """按单笔固定风险额计算仓位（risk_per_trade_usdt）+ 名义额上限封顶。"""
+
+    def _ex(self, risk=0.0, cap=0.0):
+        b = MockBroker(qty_precision=4, price_precision=2)
+        return EX.WeexBrokerExecutor(b, symbol="BTC/USDT:USDT", sandbox=True,
+                                     risk_per_trade_usdt=risk,
+                                     max_notional_usdt=cap), b
+
+    def test_risk_sizing_formula(self):
+        """qty = risk / abs(entry - stop)。"""
+        ex, _ = self._ex(risk=10.0)
+        # 风险 10U，止损距离 2 → qty = 5
+        self.assertAlmostEqual(ex._size_by_risk(0.1, 100.0, 98.0), 5.0)
+        # 止损距离 10 → qty = 1
+        self.assertAlmostEqual(ex._size_by_risk(0.1, 100.0, 90.0), 1.0)
+
+    def test_risk_sizing_capped_by_max_notional(self):
+        """名义额封顶：qty 受 max_notional_usdt 限制。"""
+        ex, _ = self._ex(risk=10.0, cap=500.0)
+        # entry=200, stop=196 → 距离4 → qty=2.5 → 名义=500（恰好上限）
+        self.assertAlmostEqual(ex._size_by_risk(0.1, 200.0, 196.0), 2.5)
+        # entry=200, stop=198 → 距离2 → qty=5 → 名义=1000 > 500 → 封顶到 2.5
+        self.assertAlmostEqual(ex._size_by_risk(0.1, 200.0, 198.0), 2.5)
+
+    def test_risk_zero_keeps_fixed_notional(self):
+        """risk=0 → 沿用原 qty（固定名义额模式，向后兼容）。"""
+        ex, _ = self._ex(risk=0.0)
+        self.assertAlmostEqual(ex._size_by_risk(0.3, 100.0, 98.0), 0.3)
+
+    def test_invalid_stop_falls_back(self):
+        """止损无效（stop=0 / 距离 0）→ 安全回退原 qty。"""
+        ex, _ = self._ex(risk=10.0)
+        self.assertAlmostEqual(ex._size_by_risk(0.3, 100.0, 0.0), 0.3)
+        self.assertAlmostEqual(ex._size_by_risk(0.3, 100.0, 100.0), 0.3)
+
+    def test_place_entry_applies_risk_sizing(self):
+        """place_entry 实际发单数量走等风险计算 + 精度向下取整。"""
+        ex, b = self._ex(risk=10.0)
+        # 风险10/距离2 = 5 → round_qty(4位) = 5.0
+        r = ex.place_entry(side="buy", qty=0.01, kind="stop", entry=100.0,
+                           stop=98.0, tp1=104.0, tp2=108.0, client_id="c1")
+        self.assertTrue(r.ok)
+        self.assertAlmostEqual(r.qty, 5.0)
+        call = [c for c in b.calls if c[0] == "place_market"][0]
+        self.assertAlmostEqual(call[3], 5.0)
+
+    def test_factory_passes_risk_params(self):
+        """工厂把 risk_per_trade_usdt / max_notional_usdt 传到执行器。"""
+        b = MockBroker()
+        ex = EX.build_executor(backend="weex", symbol="BTC/USDT:USDT",
+                               order_enabled=True, sandbox=True, broker=b,
+                               risk_per_trade_usdt=15.0, max_notional_usdt=300.0)
+        self.assertEqual(ex.risk_per_trade_usdt, 15.0)
+        self.assertEqual(ex.max_notional_usdt, 300.0)
+
+
 if __name__ == "__main__":
     unittest.main()

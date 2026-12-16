@@ -125,7 +125,16 @@ def main() -> int:
 
 
     try:
-        broker = build_broker(cfg.exchange)
+        # 挂载底层硬风控护栏：这是发单前的最后一道闸门，挂在 broker 的写请求
+        # 唯一入口上，策略/AI/手动指令都绕不过。状态文件按环境分桶，
+        # 与 engine._rebuild_broker 保持同一命名规则，避免两边基线互相污染。
+        _env = "sim" if getattr(cfg.exchange, "sandbox", True) else "live"
+        _state = Path(cfg.runtime.state_file)
+        broker = build_broker(
+            cfg.exchange,
+            risk_cfg=getattr(cfg, "risk", None),
+            state_path=_state.parent / f"hard_risk_{_env}.json",
+        )
     except BrokerError as exc:
         log.error("初始化交易所失败（%s）：%s", exc.kind, exc)
         if "api_key" in str(exc) or "passphrase" in str(exc):

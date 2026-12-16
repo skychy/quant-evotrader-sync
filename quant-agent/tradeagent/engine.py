@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ai as ai_mod  # noqa: E402
+from . import hardrisk  # noqa: E402
 from . import keystore  # noqa: E402
 from . import news as news_mod  # noqa: E402
 from . import qqbot as qq_mod  # noqa: E402
@@ -553,9 +554,22 @@ class Engine:
             log.warning("槽位风险上限自检失败：%s", exc)
 
     def _rebuild_broker(self, env: str) -> None:
-        """按 sim / live 重建 broker。签名串不含域名，所以 key 不用换。"""
+        """按 sim / live 重建 broker。签名串不含域名，所以 key 不用换。
+
+        同时挂载底层硬风控护栏（``HardRiskGuard``）：这是发单前的最后一道闸门，
+        挂在 broker 的写请求唯一入口上，无论上层是策略、AI 还是手动指令都绕不过。
+        护栏状态文件按环境分桶（sim/live 各自独立），避免两边回撤基线互相污染。
+        """
         self.cfg.exchange.sandbox = env == "sim"
-        new = build_broker(self.cfg.exchange)
+        guard_state = None
+        if self.state_path is not None:
+            guard_state = self.state_path.parent / f"hard_risk_{env}.json"
+        new = build_broker(
+            self.cfg.exchange,
+            risk_cfg=self.cfg.risk,
+            state_path=guard_state,
+            notifier=lambda text: self.alert("error", text),
+        )
         self.broker = new
         self.source = self._env_kind()  # 用唯一判定入口，与 __init__ 一致
         # 资产缓存必须立刻失效，否则切换后最多 5 秒还显示上一个账户的钱
@@ -1382,7 +1396,9 @@ class Engine:
         allowed = {"max_risk_per_trade","max_margin_pct","max_daily_drawdown","max_open_positions",
                    "max_leverage","min_stop_pct","max_stop_pct","signal_cooldown_sec",
                    "daily_loss_limit","take_profit_roi","trailing_stop_enabled",
-                   "trailing_stop_pct","trail_activate_pct"}
+                   "trailing_stop_pct","trail_activate_pct",
+                   # 底层硬风控（改动后需重建 broker 才生效，见 set_risk_rules 末尾）
+                   "max_notional_usdt","max_daily_drawdown_usdt"}
         applied = []
         # 总开关单独处理（走 set_strategy_enabled 通道，带告警）
         for ch in changes:
@@ -1461,7 +1477,37 @@ class Engine:
             self.alert("info", f"风控规则已更新：{', '.join(a['key'] for a in applied)}")
         except Exception as exc:
             return {"ok": False, "error": f"persist failed: {exc}", "applied": applied}
+        # 护栏阈值（max_notional_usdt / max_daily_drawdown_usdt / max_leverage）
+        # 是 broker 侧的只读快照：改了配置必须重建护栏才生效，
+        # 否则页面显示「已更新」而实际仍按旧阈值放行 —— 这是最坏的假安全感。
+        if any(a["key"] in ("max_notional_usdt", "max_daily_drawdown_usdt",
+                            "max_leverage") for a in applied):
+            self._refresh_guard()
         return {"ok": True, "applied": applied, "rules": self.get_risk_rules()["rules"]}
+
+    def _refresh_guard(self) -> None:
+        """按最新 risk 配置重建护栏（保留熔断状态，不清标志）。"""
+        old = getattr(self.broker, "risk_guard", None)
+        env = "sim" if getattr(self.cfg.exchange, "sandbox", True) else "live"
+        state_path = (self.state_path.parent / f"hard_risk_{env}.json"
+                      if self.state_path is not None else None)
+        try:
+            guard = hardrisk.guard_from_config(
+                self.cfg.risk, state_path=state_path,
+                notifier=lambda text: self.alert("error", text))
+            # 阈值变了不代表熔断该解除：把旧标志带过来，避免「改配置顺手绕过熔断」
+            if old is not None and old.tripped:
+                guard._status.tripped = True
+                guard._status.reason = old._status.reason
+                guard._status.tripped_at = old._status.tripped_at
+                guard._status.day_key = old._status.day_key
+                guard._status.day_start_equity = old._status.day_start_equity
+                guard._save_state()
+            self.broker.attach_guard(guard)
+            log.info("底层硬风控阈值已刷新：名义额上限=%s 日亏损上限=%s",
+                     guard.max_notional_usdt, guard.max_daily_drawdown_usdt)
+        except Exception as exc:  # noqa: BLE001 - 刷新失败保留旧护栏（旧阈值仍生效）
+            log.error("刷新底层硬风控阈值失败（继续沿用旧阈值）：%s", exc)
 
     def risk_budget(self) -> dict:
         equity = float(self.state.get("last_equity") or 0)
@@ -3650,6 +3696,30 @@ class Engine:
             return [asdict(a) for a in self._alerts if a.id > since_id]
 
     # ================================================================== 熔断
+    def _sync_hard_risk(self, equity: float) -> None:
+        """把权益喂给底层硬风控护栏（触发时由护栏自行全平 + 通知）。
+
+        护栏未挂载（外部传入的 broker、联调场景）时静默跳过。
+        这里刻意用 try/except 兜住：护栏本身出问题不能连累引擎主循环，
+        而护栏的「拒绝下单」是发生在 broker 内部、不依赖本方法。
+        """
+        guard = getattr(self.broker, "risk_guard", None)
+        if guard is None:
+            return
+        try:
+            res = self.broker.guard_update_equity(float(equity))
+        except Exception as exc:  # noqa: BLE001 - 护栏异常不影响引擎主循环
+            log.warning("底层硬风控采样失败（不影响止损与现有仓位）：%s", exc)
+            return
+        if res.get("just_tripped"):
+            # 护栏已执行全平与通知；这里把引擎侧的开仓门也一并关上，
+            # 让 UI/QQ 的「为何不能开仓」能显示统一原因。
+            with self._state_lock:
+                bl = self._env_baseline()
+                bl["breaker_tripped"] = True
+                bl["breaker_reason"] = str(res.get("reason") or "底层硬风控熔断")
+                self._save_state()
+
     def _update_breaker(self, equity: float, env: str | None = None) -> None:
         # 模拟盘绕过风控时不熔断
         if self._sim_risk_bypass():
@@ -3661,6 +3731,9 @@ class Engine:
         # 权益为 0 本身也不需要熔断保护——没权益就没有仓位，风险敞口已经是 0。
         if equity is None or float(equity) <= 0:
             return
+        # 底层硬风控同步采样：它独立于本引擎的基线，且发单时真正拦得住。
+        # 触发时会自行全平 + 通知（见 HardRiskGuard.trip_and_flatten）。
+        self._sync_hard_risk(equity)
 
         # 基线全部按环境分桶：模拟盘和实盘是两个独立钱包，各自维护
         # 日初权益/峰值/回撤基准，互不串味。

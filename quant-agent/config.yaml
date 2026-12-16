@@ -71,6 +71,16 @@ risk:
   liq_buffer_pct: 0.002
   protection_stop_pct: 0.02
   signal_cooldown_sec: 300      # 同方向信号冷却，防止损后立刻反手
+  # ── 底层硬风控（HardRiskGuard，挂在 broker 发单唯一入口，绕不过）──
+  # max_notional_usdt：单笔最大名义本金。超过直接拒绝下单，与策略/AI 无关。
+  #   0 = 不限制（不建议：等于把最后一道闸门关掉）。这里给 200U 作为保守默认，
+  #   沙盒验证阶段够用；实盘按账户规模调整（建议 ≤ 权益的 10~20%）。
+  max_notional_usdt: 200.0
+  # max_daily_drawdown_usdt：日内最大亏损金额（USDT），与比例取先到者。
+  #   0 = 只看比例。设了金额后，小账户也能在绝对亏损上兜底。
+  max_daily_drawdown_usdt: 0.0
+  # hard_risk_enabled：总开关。False 时不挂载护栏（仅联调/排障用，实盘勿关）。
+  hard_risk_enabled: true
 
 runtime:
   # poll_interval_sec 不能太小：每 tick 要发 equity + positions + open_orders

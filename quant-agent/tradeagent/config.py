@@ -76,6 +76,13 @@ class RiskCfg:
     max_risk_per_trade: float = 0.02      # 单笔最大亏损 / 总权益
     max_margin_pct: float = 0.25          # 单仓占用保证金 / 总权益
     max_daily_drawdown: float = 0.06      # 日回撤熔断线
+    # 底层硬风控（HardRiskGuard）阈值。0 = 不启用该项限制。
+    #   max_notional_usdt      单笔最大名义本金（USDT），超过直接拒绝下单
+    #   max_daily_drawdown_usdt 日内最大亏损金额（USDT），与 max_daily_drawdown 取先到者
+    max_notional_usdt: float = 0.0
+    max_daily_drawdown_usdt: float = 0.0
+    # 底层硬风控总开关（挂载护栏）。False 时 broker 不做发单前硬校验。
+    hard_risk_enabled: bool = True
     max_open_positions: int = 2
     min_stop_pct: float = 0.004
     max_stop_pct: float = 0.05

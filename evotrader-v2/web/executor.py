@@ -210,7 +210,8 @@ class WeexBrokerExecutor(BaseExecutor):
     name = "weex_broker"
 
     def __init__(self, broker: Any, *, symbol: str, sandbox: bool = True,
-                 live_confirm: str = ""):
+                 live_confirm: str = "", risk_per_trade_usdt: float = 0.0,
+                 max_notional_usdt: float = 0.0):
         # ---- 双锁：先校验，再赋值（失败即抛，不留下半初始化实例） ----
         if not sandbox and str(live_confirm or "") != LIVE_CONFIRM_TOKEN:
             raise LiveSafetyError(
@@ -223,6 +224,10 @@ class WeexBrokerExecutor(BaseExecutor):
         self.symbol = symbol
         self.sandbox = bool(sandbox)
         self.live_confirm = str(live_confirm or "")
+        # 等风险仓位：risk_per_trade_usdt>0 时按「风险额/止损距离」定仓位
+        self.risk_per_trade_usdt = max(0.0, float(risk_per_trade_usdt or 0.0))
+        # 单笔最大名义额上限（USDT）；0=不限制（由底层硬风控兜底）
+        self.max_notional_usdt = max(0.0, float(max_notional_usdt or 0.0))
         self._error = ""
 
     # ---------- 能力声明 ----------
@@ -253,16 +258,42 @@ class WeexBrokerExecutor(BaseExecutor):
     def _rp(self, price: float) -> float:
         return float(self.broker.round_price(self.symbol, price))
 
+    def _size_by_risk(self, qty: float, entry: float, stop: float) -> float:
+        """等风险仓位：risk_per_trade_usdt>0 且止损有效时按风险额定仓。
+
+        公式：qty = risk_per_trade_usdt / abs(entry - stop)
+        结果再受 max_notional_usdt 封顶（名义额 = qty × entry），
+        最后交给 round_qty 向下取整。
+        不满足条件（risk<=0 或止损无效）时返回原 qty（沿用固定名义额模式）。
+        """
+        if self.risk_per_trade_usdt <= 0:
+            return qty
+        try:
+            e = abs(float(entry or 0.0))
+            s = abs(float(stop or 0.0))
+        except (TypeError, ValueError):
+            return qty
+        if e <= 0 or s <= 0 or abs(e - s) <= 0:
+            return qty
+        q = self.risk_per_trade_usdt / abs(e - s)
+        # 名义额上限封顶
+        if self.max_notional_usdt > 0 and e > 0:
+            cap_qty = self.max_notional_usdt / e
+            q = min(q, cap_qty)
+        return q
+
     # ---------- 交易动作 ----------
     def place_entry(self, *, side: str, qty: float, kind: str, entry: float,
                     stop: float, tp1: float, tp2: float,
                     client_id: str) -> FillResult:
         """开仓：市价（市价单不需要 entry 价），随后由上层挂止损。
 
-        数量过 round_qty（向下），止损/止盈价格过 round_price 后回传给调用方
+        数量优先走等风险仓位（risk_per_trade_usdt>0 且止损有效），
+        否则沿用固定名义额换算的 qty。均过 round_qty（向下），
+        止损/止盈价格过 round_price 后回传给调用方
         （本方法返回对齐后的 qty/price，供上层写日志与挂保护单）。
         """
-        q = self._rq(qty, up=False)
+        q = self._rq(self._size_by_risk(qty, entry, stop), up=False)
         if q <= 0:
             reason = (f"{self.symbol} 数量 {qty} 按步长取整后为 0（低于最小下单量），"
                       "已本地拒绝，未发送请求")
@@ -384,7 +415,9 @@ def _pick_order_id(resp: Any) -> str:
 # --------------------------------------------------------------------------- #
 def build_executor(*, backend: str = "paper", symbol: str = "BTC/USDT:USDT",
                    order_enabled: bool = False, sandbox: bool = True,
-                   live_confirm: str = "", broker: Any = None) -> BaseExecutor:
+                   live_confirm: str = "", broker: Any = None,
+                   risk_per_trade_usdt: float = 0.0,
+                   max_notional_usdt: float = 0.0) -> BaseExecutor:
     """按配置构建执行后端。
 
     backend:
@@ -394,6 +427,10 @@ def build_executor(*, backend: str = "paper", symbol: str = "BTC/USDT:USDT",
     双锁规则（仅当 order_enabled=True 时才可能进入 weex 分支）：
       - sandbox=True  → 放行（WEEX 模拟环境）
       - sandbox=False → 必须 live_confirm == LIVE_CONFIRM_TOKEN，否则 LiveSafetyError
+
+    等风险仓位：
+      - risk_per_trade_usdt>0 → 按「风险额/止损距离」定仓（再受 max_notional_usdt 封顶）
+      - 否则沿用固定名义额（notional_usdt / entry）
     """
     b = str(backend or "paper").lower()
     if b in ("paper", "paperexecutor", ""):
@@ -404,5 +441,7 @@ def build_executor(*, backend: str = "paper", symbol: str = "BTC/USDT:USDT",
             log.info("order_enabled=False，WEEX 后端降级为纸面成交")
             return PaperExecutor(symbol=symbol)
         return WeexBrokerExecutor(broker, symbol=symbol, sandbox=sandbox,
-                                  live_confirm=live_confirm)
+                                  live_confirm=live_confirm,
+                                  risk_per_trade_usdt=risk_per_trade_usdt,
+                                  max_notional_usdt=max_notional_usdt)
     raise ExecutorError(f"未知执行后端：{backend!r}（支持 paper / weex）")
