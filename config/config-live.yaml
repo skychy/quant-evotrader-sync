@@ -35,6 +35,13 @@ risk:
   max_risk_per_trade: 0.02
   max_margin_pct: 0.25
   max_daily_drawdown: 0.06
+  # ── 底层硬风控（HardRiskGuard，挂在 broker 发单唯一入口，绕不过）──
+  # 实盘单笔最大名义本金：严格 50 USDT。超过直接拒绝下单，与策略/AI 无关。
+  max_notional_usdt: 50.0
+  # 日内最大亏损金额（USDT），与比例取先到者；0=只看比例
+  max_daily_drawdown_usdt: 0.0
+  # 总开关：False 时不挂载护栏（仅联调/排障用，实盘勿关）
+  hard_risk_enabled: true
   max_open_positions: 10
   min_stop_pct: 0.004
   max_stop_pct: 0.05
@@ -74,6 +81,15 @@ api:
   port: 8787
   token_env: AGENT_API_TOKEN
   evolve_base_url: http://192.168.1.10:8777
+# evotrader-v2 执行器配置（WeexBrokerExecutor 桥接用）
+live:
+  order_enabled: false            # 红线：默认关闭，显式打开才可能真下单
+  sandbox: false                  # 实盘域名（api-contract）
+  live_confirm: ""                # 真开实盘需 "LIVE_WEEX_CONFIRMED"
+  notional_usdt: 50.0             # 固定名义额：50 USDT
+  max_notional_usdt: 50.0         # 单笔最大名义本金硬上限：50 USDT
+  risk_per_trade_usdt: 0.0        # 0=沿用 notional_usdt 固定名义额
+  leverage: 5
 portfolio:
   default_slot_risk: 0.01
   max_total_risk: 0.04

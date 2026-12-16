@@ -73,9 +73,8 @@ risk:
   signal_cooldown_sec: 300      # 同方向信号冷却，防止损后立刻反手
   # ── 底层硬风控（HardRiskGuard，挂在 broker 发单唯一入口，绕不过）──
   # max_notional_usdt：单笔最大名义本金。超过直接拒绝下单，与策略/AI 无关。
-  #   0 = 不限制（不建议：等于把最后一道闸门关掉）。这里给 200U 作为保守默认，
-  #   沙盒验证阶段够用；实盘按账户规模调整（建议 ≤ 权益的 10~20%）。
-  max_notional_usdt: 200.0
+  #   实盘口径：严格限制 50 USDT；模拟盘设 0（不限制）。
+  max_notional_usdt: 50.0
   # max_daily_drawdown_usdt：日内最大亏损金额（USDT），与比例取先到者。
   #   0 = 只看比例。设了金额后，小账户也能在绝对亏损上兜底。
   max_daily_drawdown_usdt: 0.0
@@ -93,7 +92,7 @@ runtime:
   state_file: data/state.json
   dry_run: true                 # 上线第一周保持 true，只看告警不下单
   log_level: INFO
-  strategy_enabled: true
+  strategy_enabled: false       # 严守默认安全红线：实盘默认关策略，显式打开才跑
   # 进程日志落盘（排障用）。留空 = 只打 stdout。8MB × 5 份后自动轮转。
   log_file: data/tradeagent.log
   log_max_mb: 8
