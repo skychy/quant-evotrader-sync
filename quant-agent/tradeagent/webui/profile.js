@@ -1176,6 +1176,16 @@
     $("pf-ai-timeout").value = d.timeout_sec || 30;
     $("pf-ai-tokens").value = d.max_tokens || 1200;
 
+    // 快慢分级模型 + 本地推理节点（收口自 evotrader-v2，此处为唯一入口）
+    $("pf-ai-fast").value = d.fast_model || "";
+    $("pf-ai-reasoning").value = d.reasoning_model || "";
+    $("pf-ai-local-base").value = d.local_base_url || "";
+    $("pf-ai-local-model").value = d.local_model || "";
+    const cs = d.circuit || null;
+    if (cs && cs.state && cs.state !== "closed") {
+      $("pf-ai-local-base").placeholder = `本地节点熔断中（${cs.state}）`;
+    }
+
     const box = $("pf-ai-key-state");
     if (d.key_set) {
       box.hidden = false;
@@ -1229,6 +1239,11 @@
       model: ($("pf-ai-model").value || "").trim(),
       timeout_sec: Number($("pf-ai-timeout").value) || 30,
       max_tokens: Number($("pf-ai-tokens").value) || 1200,
+      // 快慢分级 + 本地节点：进化交易侧会实时读取这几个字段
+      fast_model: ($("pf-ai-fast").value || "").trim(),
+      reasoning_model: ($("pf-ai-reasoning").value || "").trim(),
+      local_base_url: ($("pf-ai-local-base").value || "").trim(),
+      local_model: ($("pf-ai-local-model").value || "").trim(),
     };
     if (includeSwitch) {
       body.enabled = $("pf-ai-enabled").getAttribute("aria-checked") === "true";

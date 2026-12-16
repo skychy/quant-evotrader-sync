@@ -302,6 +302,11 @@ class AICfg:
     timeout_sec: int = 30
     max_tokens: int = 1200
     temperature: float = 0.2
+    # 快慢模型分级 + 本地推理节点（收口自 evotrader-v2，个人中心统一管理）
+    fast_model: str = ""
+    reasoning_model: str = ""
+    local_base_url: str = ""
+    local_model: str = ""
 
     @property
     def key(self) -> str:

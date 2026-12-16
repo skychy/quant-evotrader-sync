@@ -279,6 +279,36 @@
 
       <div class="pf-field-row">
         <div class="pf-field">
+          <label for="pf-ai-fast">Fast 模型 <span class="pf-opt">（快）</span></label>
+          <input type="text" id="pf-ai-fast" autocomplete="off" spellcheck="false"
+                 placeholder="如 deepseek-v4.1-flash" />
+          <div class="pf-field-hint">高频逐棒推演用，留空=回退主模型</div>
+        </div>
+        <div class="pf-field">
+          <label for="pf-ai-reasoning">Reasoning 模型 <span class="pf-opt">（深）</span></label>
+          <input type="text" id="pf-ai-reasoning" autocomplete="off" spellcheck="false"
+                 placeholder="如 deepseek-v4.1" />
+          <div class="pf-field-hint">盘后复盘/基因变异用，留空=回退主模型</div>
+        </div>
+      </div>
+
+      <div class="pf-field-row">
+        <div class="pf-field">
+          <label for="pf-ai-local-base">本地推理节点 <span class="pf-opt">（选填）</span></label>
+          <input type="text" id="pf-ai-local-base" autocomplete="off" spellcheck="false"
+                 placeholder="http://192.168.1.12:8080/v1" />
+          <div class="pf-field-hint">局域网 vLLM/llama.cpp，离线时自动熔断切在线</div>
+        </div>
+        <div class="pf-field">
+          <label for="pf-ai-local-model">本地模型名</label>
+          <input type="text" id="pf-ai-local-model" autocomplete="off" spellcheck="false"
+                 placeholder="如 qwen2.5:14b" />
+          <div class="pf-field-hint">本地端点使用的模型</div>
+        </div>
+      </div>
+
+      <div class="pf-field-row">
+        <div class="pf-field">
           <label for="pf-ai-timeout">超时（秒）</label>
           <input type="number" id="pf-ai-timeout" min="5" max="180" step="5" value="30" />
         </div>

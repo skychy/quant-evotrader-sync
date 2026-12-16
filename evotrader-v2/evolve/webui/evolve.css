@@ -411,3 +411,27 @@ tbody tr:hover td { background: var(--surface); }
   .btn { min-height: 44px; }
   .btn.mini { min-height: 32px; padding: 3px 9px; }
 }
+
+/* 个人中心联动条（大模型配置已收口到 /profile，此处只读） */
+.profile-link-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; margin-bottom: 12px;
+  border: 1px solid var(--border, #2a2f3a); border-radius: 8px;
+  background: var(--card-muted, rgba(255, 255, 255, 0.03));
+}
+.profile-link-bar .plb-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.plb-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+.plb-dot.on   { background: var(--ok, #3fb950); }
+.plb-dot.warn { background: var(--warn, #d29922); }
+.plb-dot.off  { background: var(--muted, #6e7681); }
+
+.profile-readout { gap: 8px 18px; margin-bottom: 10px; }
+.profile-readout > div { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.profile-readout .k {
+  font-size: 12px; color: var(--muted, #8b949e);
+  flex: 0 0 auto; white-space: nowrap;
+}
+.profile-readout .v {
+  font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}

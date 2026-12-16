@@ -227,68 +227,56 @@
       <pre id="assist-a" class="assist-a mono hidden"></pre>
     </section>
 
-    <!-- 大模型配置 -->
-    <details class="card llm-card span2">
-      <summary><h2 class="summary-h2">大模型配置（OpenAI 兼容 · 主端点 + 在线兜底）</h2></summary>
+    <!-- 大模型配置：已收口到「个人中心」，此处只读联动摘要 -->
+    <details class="card llm-card span2" id="llm-link-card">
+      <summary><h2 class="summary-h2">大模型配置（已联动个人中心 · 只读）</h2></summary>
+
+      <div class="profile-link-bar">
+        <div class="plb-left">
+          <span class="plb-dot" id="plb-dot"></span>
+          <span id="plb-text">正在读取个人中心配置…</span>
+        </div>
+        <a class="btn primary" href="/profile" target="_blank" rel="noreferrer">
+          前往个人中心修改
+        </a>
+      </div>
+
+      <div class="grid-2 profile-readout" id="profile-readout" hidden>
+        <div><span class="k">在线端点</span><span class="v mono" id="pr-base">-</span></div>
+        <div><span class="k">主模型</span><span class="v mono" id="pr-model">-</span></div>
+        <div><span class="k">Fast 模型（生效）</span><span class="v mono" id="pr-fast">-</span></div>
+        <div><span class="k">Reasoning 模型（生效）</span><span class="v mono" id="pr-reason">-</span></div>
+        <div><span class="k">本地推理节点</span><span class="v mono" id="pr-local">-</span></div>
+        <div><span class="k">API Key</span><span class="v mono" id="pr-key">-</span></div>
+      </div>
+
+      <p class="hint" id="profile-hint">
+        在线 API URL / Key / 快慢分级模型统一在「个人中心」维护，保存后此处自动生效，无需重复填写。
+      </p>
+
+      <h3>进化引擎专属超参（仅此处设置）</h3>
       <div class="grid-2">
-        <label>主端点 base_url
-          <input id="in-base-url" placeholder="http://127.0.0.1:11434/v1" />
-        </label>
-        <label>主端点模型名
-          <input id="in-model" placeholder="qwen2.5:14b" />
-        </label>
-        <label>fast 模型（高频逐棒推演，低延迟；留空=回退主模型）
-          <input id="in-fast-model" placeholder="deepseek-v4.1-flash" />
-        </label>
-        <label>reasoning 模型（盘后复盘/基因变异，深推理；留空=回退主模型）
-          <input id="in-reasoning-model" placeholder="deepseek-v4.1" />
-        </label>
-        <label>主端点 api_key（可选；留空=不修改）
-          <input id="in-api-key" type="password" placeholder="本地服务通常留空" />
-        </label>
-        <label>超时（秒）
-          <input id="in-timeout" type="number" min="5" max="600" value="60" />
+        <label>每代 LLM 候选数
+          <input id="in-per-round" type="number" min="0" max="6" value="2" />
         </label>
         <label>max_tokens（思考模型需 ≥ 2048）
           <input id="in-max-tokens" type="number" min="256" max="16384" value="4096" />
         </label>
-        <label>每代 LLM 候选数
-          <input id="in-per-round" type="number" min="0" max="6" value="2" />
+        <label>超时（秒）
+          <input id="in-timeout" type="number" min="5" max="600" value="60" />
         </label>
         <label class="check-line">
           <input id="in-llm-enabled" type="checkbox" /> 启用 LLM 生成/变异
         </label>
       </div>
 
-      <h3>在线兜底（primary 失败时自动切换）</h3>
-      <div class="grid-2">
-        <label class="check-line">
-          <input id="in-fb-enabled" type="checkbox" /> 启用 fallback
-        </label>
-        <label>名称
-          <input id="in-fb-name" placeholder="fallback" />
-        </label>
-        <label>fallback base_url
-          <input id="in-fb-base-url" placeholder="https://api.example.com/v1（示例）" />
-        </label>
-        <label>fallback 模型名
-          <input id="in-fb-model" placeholder="gpt-4o-mini（示例）" />
-        </label>
-        <label>fallback api_key（留空=不修改）
-          <input id="in-fb-api-key" type="password" placeholder="保存在 .env，不回显" />
-        </label>
-        <label>fallback 超时（秒）
-          <input id="in-fb-timeout" type="number" min="5" max="600" value="60" />
-        </label>
-      </div>
-
       <div class="row">
-        <button id="btn-llm-save" class="btn primary">保存配置</button>
+        <button id="btn-llm-save" class="btn primary">保存超参</button>
         <button id="btn-llm-test" class="btn ghost">测试连接</button>
         <span id="llm-state" class="hint"></span>
       </div>
       <div id="llm-provider-state" class="provider-state mono"></div>
-      <p class="hint">Key 只存工作目录 .env（EVOLVE_LLM_API_KEY / EVOLVE_LLM_FALLBACK_API_KEY），页面与接口只回显打码值；LLM 全部不可用时自动回退为纯随机变异，不中断进化。</p>
+      <p class="hint">Key 只存个人中心 .env（不回显明文）；本地节点离线时自动熔断切在线兜底，LLM 全部不可用时回退为纯随机变异，不中断进化。</p>
     </details>
 
     <!-- 每代结果 -->

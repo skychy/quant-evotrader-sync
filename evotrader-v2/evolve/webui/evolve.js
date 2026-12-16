@@ -384,21 +384,34 @@
   }
 
   function fillLlmForm(llm) {
-    $("in-base-url").value = llm.base_url || "";
-    $("in-model").value = llm.model || "";
-    $("in-fast-model").value = llm.fast_model || "";
-    $("in-reasoning-model").value = llm.reasoning_model || "";
+    // 在线端点 / Key / 分级模型已收口到个人中心，此处不再有对应输入框。
+    // 只保留进化引擎专属超参。
     $("in-timeout").value = llm.timeout_sec || 60;
     $("in-max-tokens").value = llm.max_tokens || 4096;
     $("in-per-round").value = (llm.generate_per_round === undefined
       ? 2 : llm.generate_per_round);
     $("in-llm-enabled").checked = !!llm.enabled;
-    var fb = llm.fallback || {};
-    $("in-fb-enabled").checked = !!fb.enabled;
-    $("in-fb-name").value = fb.name || "";
-    $("in-fb-base-url").value = fb.base_url || "";
-    $("in-fb-model").value = fb.model || "";
-    $("in-fb-timeout").value = fb.timeout_sec || 60;
+  }
+
+  function fillProfileLink(p) {
+    var dot = $("plb-dot"), text = $("plb-text"), box = $("profile-readout");
+    if (!p || !p.linked) {
+      dot.className = "plb-dot off";
+      text.textContent = (p && p.message) || "个人中心未配置大模型";
+      box.hidden = true;
+      return;
+    }
+    dot.className = "plb-dot " + (p.enabled ? "on" : "warn");
+    text.textContent = p.message || "已联动个人中心大模型配置";
+    box.hidden = false;
+    $("pr-base").textContent = p.base_url || "-";
+    $("pr-model").textContent = p.model || "-";
+    $("pr-fast").textContent = p.effective_fast || "-";
+    $("pr-reason").textContent = p.effective_reasoning || "-";
+    $("pr-local").textContent = p.local_base_url
+      ? (p.local_base_url + (p.local_model ? " · " + p.local_model : ""))
+      : "未配置（仅在线）";
+    $("pr-key").textContent = p.api_key_set ? (p.api_key_masked || "已设置") : "未设置";
   }
 
   function fillDataForm(d) {
@@ -1071,10 +1084,8 @@
     $(id).addEventListener("input", markTouched(function (v) { liveTouched = v; }));
     $(id).addEventListener("change", markTouched(function (v) { liveTouched = v; }));
   });
-  ["in-base-url", "in-model", "in-fast-model", "in-reasoning-model",
-   "in-timeout", "in-max-tokens", "in-per-round",
-   "in-llm-enabled", "in-fb-enabled", "in-fb-name", "in-fb-base-url",
-   "in-fb-model", "in-fb-timeout"].forEach(function (id) {
+  ["in-timeout", "in-max-tokens", "in-per-round",
+   "in-llm-enabled"].forEach(function (id) {
     $(id).addEventListener("input", markTouched(function (v) { llmTouched = v; }));
     $(id).addEventListener("change", markTouched(function (v) { llmTouched = v; }));
   });
@@ -1121,33 +1132,18 @@
     });
   });
 
-  /* ---------------- 大模型 ---------------- */
+  /* ---------------- 大模型（在线端点/Key/分级模型已收口到个人中心） ---------------- */
   $("btn-llm-save").addEventListener("click", function () {
+    // 只提交进化引擎专属超参；base_url / api_key / 分级模型由个人中心管理，
+    // 不在此处发送，避免把 evolve 变成第二份配置源。
     var body = {
-      base_url: $("in-base-url").value.trim(),
-      model: $("in-model").value.trim(),
-      fast_model: $("in-fast-model").value.trim(),
-      reasoning_model: $("in-reasoning-model").value.trim(),
       timeout_sec: parseInt($("in-timeout").value, 10) || 60,
       max_tokens: parseInt($("in-max-tokens").value, 10) || 4096,
       enabled: $("in-llm-enabled").checked,
-      generate_per_round: parseInt($("in-per-round").value, 10),
-      fallback: {
-        enabled: $("in-fb-enabled").checked,
-        name: $("in-fb-name").value.trim() || "fallback",
-        base_url: $("in-fb-base-url").value.trim(),
-        model: $("in-fb-model").value.trim(),
-        timeout_sec: parseInt($("in-fb-timeout").value, 10) || 60
-      }
+      generate_per_round: parseInt($("in-per-round").value, 10)
     };
-    var key = $("in-api-key").value.trim();
-    if (key) body.api_key = key;
-    var fbKey = $("in-fb-api-key").value.trim();
-    if (fbKey) body.fallback.api_key = fbKey;
     api("/api/evolve/llm", { method: "POST", body: JSON.stringify(body) })
       .then(function () {
-        $("in-api-key").value = "";
-        $("in-fb-api-key").value = "";
         llmTouched = false;
         refreshAll();
       })
@@ -1179,6 +1175,8 @@
     api("/api/evolve/results?limit=30").then(renderResults).catch(function () {});
     api("/api/evolve/population").then(renderPopulation).catch(function () {});
     loadDecisions();
+    // 个人中心联动摘要（只读）：让页面直观看到当前生效的端点与分级模型
+    api("/api/evolve/profile").then(fillProfileLink).catch(function () {});
   }
 
   $("btn-refresh").addEventListener("click", function () {

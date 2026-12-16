@@ -171,7 +171,9 @@ def get_shared_engine(config_path: str | Path) -> EvolutionEngine:
             # notify 侧再依次回退 EVOLVE_CONSOLE_CONFIG 与 workdir/config.yaml。
             notifier = build_notifier(workdir, cfg.notify,
                                       main_config=config_path)
-            _SHARED["engine"] = EvolutionEngine(workdir, cfg, notifier=notifier)
+            # main_config 传入引擎：个人中心是外部设置（大模型等）的唯一真值源
+            _SHARED["engine"] = EvolutionEngine(
+                workdir, cfg, notifier=notifier, main_config=config_path)
             _SHARED["key"] = key
         return _SHARED["engine"]
 
@@ -218,6 +220,12 @@ def dispatch_get(engine: EvolutionEngine, path: str, qs: dict) -> tuple[int, dic
         return 200, engine.experience_view(limit, offset, mark)
     if path == "/api/evolve/console":
         return 200, engine.console_view()
+    if path == "/api/evolve/profile":
+        # 只读联动摘要：/evolve 页面据此显示「已联动个人中心」与生效模型名。
+        # 绝不含密钥明文；修改请前往个人中心（/profile）。
+        from . import profile_sync
+        return 200, {"ok": True,
+                     **profile_sync.profile_view(getattr(engine, "_main_config", None))}
     return 404, {"ok": False, "error": "not found"}
 
 

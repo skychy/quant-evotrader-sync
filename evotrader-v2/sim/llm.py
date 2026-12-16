@@ -262,6 +262,8 @@ def _key_default(base: str) -> str:
 
 def model_config() -> dict:
     """内部实现。"""
+    # 每次读取配置都重新对齐个人中心：个人中心改完立刻可见（热生效）
+    sync_from_profile()
     base = _base()
     key = OVERRIDE_KEY or _key_default(base)
     return {
@@ -412,6 +414,60 @@ def _post_fallback(payload: dict, diagnostics: dict | None) -> tuple[str, dict] 
 
 
 _load_overrides()
+
+
+# ---------------------------------------------------------------------------
+# 个人中心联动（单向：个人中心是真值源，本地 .model_cfg.json 仅作回退）
+#
+# 顺序：个人中心的 base/model/分级模型/本地节点 > 本地设置页 > 默认值。
+# 每次读取配置时重新同步，所以个人中心一改，下一轮就生效，无需重启。
+# 用函数级导入避免 sim/evolve 之间的循环依赖。
+# ---------------------------------------------------------------------------
+def sync_from_profile() -> bool:
+    """把个人中心的大模型配置同步到运行时覆盖值。返回是否发生覆盖。"""
+    global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY, FAST_MODEL, REASONING_MODEL
+    try:
+        from evolve import profile_sync
+    except ImportError:
+        return False
+    try:
+        prof = profile_sync.profile_llm()
+    except Exception as exc:  # noqa: BLE001 - 联动失败不该影响行情/交易
+        logger.debug("读取个人中心大模型配置失败：%s", exc)
+        return False
+    if not prof.get("configured"):
+        return False
+
+    changed = False
+    # 在线端点：优先本地节点（若配置了 local_base_url），否则在线 base_url
+    target_base = prof.get("local_base_url") or prof.get("base_url") or ""
+    target_model = prof.get("local_model") or prof.get("model") or ""
+    if target_base and OVERRIDE_BASE != target_base:
+        OVERRIDE_BASE = target_base
+        changed = True
+    if target_model and OVERRIDE_MODEL != target_model:
+        OVERRIDE_MODEL = target_model
+        changed = True
+    if prof.get("api_key_set") and prof.get("api_key"):
+        if OVERRIDE_KEY != prof["api_key"]:
+            OVERRIDE_KEY = prof["api_key"]
+            changed = True
+    fast = prof.get("fast_model") or ""
+    reason = prof.get("reasoning_model") or ""
+    if FAST_MODEL != fast:
+        FAST_MODEL = fast
+        changed = True
+    if REASONING_MODEL != reason:
+        REASONING_MODEL = reason
+        changed = True
+    if changed:
+        logger.info("sim/llm 已联动个人中心：base=%s model=%s fast=%s reasoning=%s",
+                    OVERRIDE_BASE, OVERRIDE_MODEL, FAST_MODEL or "-", REASONING_MODEL or "-")
+    return changed
+
+
+# 启动即同步一次（个人中心是真值源）
+sync_from_profile()
 
 
 def _apply_request_options(payload: dict, effort: str) -> None:

@@ -107,6 +107,14 @@ class AIConfig:
     # 温度给 0.2：复核要的是稳定判断，不是创意。同一份打分问两次
     # 得到两个相反结论，比不接 AI 更糟。
     temperature: float = 0.2
+    # ---- 快慢模型分级（收口自 evotrader-v2，见 profile_sync）----
+    # fast=高频逐棒实时推演（低延迟）；reasoning=盘后复盘/基因变异（深推理）。
+    # 空串 = 回退到主模型 model，兼容旧的单模型配置。
+    fast_model: str = ""
+    reasoning_model: str = ""
+    # 本地推理节点（如 192.168.1.12:8080/v1）。留空 = 只用在线端点。
+    local_base_url: str = ""
+    local_model: str = ""
 
     def resolved(self) -> dict[str, Any]:
         """补齐 provider 预设的空字段，返回最终生效的 (base_url, model)。"""

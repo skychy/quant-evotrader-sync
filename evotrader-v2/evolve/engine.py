@@ -26,6 +26,7 @@ from . import gene as G
 from . import insights as I
 from . import market as M
 from . import operators as OP
+from . import profile_sync
 from . import store
 from .advisor import StrategyAdvisor
 from .assist import AssistService
@@ -45,11 +46,18 @@ class ModeError(RuntimeError):
 class EvolutionEngine:
     def __init__(self, workdir: str | Path, cfg: C.EvolveCfg | None = None,
                  *, llm_client=None, notifier=None, data_loader=None,
-                 console_client=None, assist_service=None):
+                 console_client=None, assist_service=None,
+                 main_config: str | Path | None = None):
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
         C.load_env_file(self.workdir / ".env")
         self.cfg = cfg or C.load_config(self.workdir)
+        # 个人中心主配置路径（EVOLVE_CONSOLE_CONFIG / 默认候选）。
+        # 大模型等外部设置以它为唯一真值源，见 profile_sync。
+        self._main_config = (str(main_config) if main_config
+                             else str(profile_sync.console_config_path() or ""))
+        # 启动即把个人中心的在线大模型配置投影到 cfg.llm（单向联动）
+        profile_sync.apply_to_llm_cfg(self.cfg.llm, main_config=self._main_config)
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -112,11 +120,30 @@ class EvolutionEngine:
 
     # ---------- LLM ----------
     def _llm_build(self) -> None:
+        """构建 LLM 客户端。个人中心改了配置会自动重建（见 _llm_refresh）。
+
+        单向联动：个人中心的在线大模型配置是真值源，evolve 侧不再独立维护。
+        每次调用都重新读个人中心 —— 个人中心一改，下一轮就生效。
+        """
+        # 个人中心快照变化 → 丢弃旧客户端，强制重建
+        prof = profile_sync.profile_llm(self._main_config)
+        fp = (prof.get("base_url", ""), prof.get("model", ""),
+              prof.get("fast_model", ""), prof.get("reasoning_model", ""),
+              prof.get("enabled"), prof.get("api_key_set"))
+        if fp != getattr(self, "_llm_profile_fp", None):
+            self._llm_profile_fp = fp
+            self._llm_client = None      # 触发下方重建
+            if prof.get("configured"):
+                log.info("检测到个人中心大模型配置变更，重建 LLM 客户端")
+
         if self._llm_client is None and self.cfg.llm.enabled:
             providers: list[tuple[str, LLMClient]] = []
             primary = self.cfg.llm.primary_provider()
             if primary.base_url and primary.model:
-                key = os.environ.get(primary.api_key_env, "").strip()
+                # 密钥实时从个人中心 .env / 进程环境解析（不落盘）
+                key = profile_sync.resolve_secret(
+                    primary.api_key_env, main_config=self._main_config) \
+                    or os.environ.get(primary.api_key_env, "").strip()
                 try:
                     providers.append((primary.name, LLMClient(
                         primary.base_url, primary.model, api_key=key,
@@ -127,7 +154,9 @@ class EvolutionEngine:
                     self.last_error = str(exc)
             fb = self.cfg.llm.fallback
             if fb is not None and fb.enabled and fb.base_url and fb.model:
-                key = os.environ.get(fb.api_key_env, "").strip()
+                key = profile_sync.resolve_secret(
+                    fb.api_key_env, main_config=self._main_config) \
+                    or os.environ.get(fb.api_key_env, "").strip()
                 try:
                     providers.append((fb.name or "fallback", LLMClient(
                         fb.base_url, fb.model, api_key=key,
@@ -147,6 +176,14 @@ class EvolutionEngine:
                 temperature=self.cfg.llm.temperature)
         else:
             self._advisor = None
+
+    def _llm_refresh(self) -> bool:
+        """对外入口：按个人中心最新配置刷新 LLM（热生效）。返回是否发生重建。"""
+        before = id(self._llm_client)
+        # 先把个人中心的非密钥字段覆盖到 cfg.llm，再重建客户端
+        profile_sync.apply_to_llm_cfg(self.cfg.llm, main_config=self._main_config)
+        self._llm_build()
+        return id(self._llm_client) != before
 
     def _latest_provider(self) -> str:
         return str(getattr(self._llm_client, "last_provider", "") or "")

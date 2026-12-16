@@ -1164,6 +1164,11 @@ class Engine:
             "timeout_sec": cfg.timeout_sec,
             "max_tokens": cfg.max_tokens,
             "temperature": cfg.temperature,
+            # 快慢分级 + 本地节点（收口自 evotrader-v2，此处为唯一入口）
+            "fast_model": getattr(cfg, "fast_model", ""),
+            "reasoning_model": getattr(cfg, "reasoning_model", ""),
+            "local_base_url": getattr(cfg, "local_base_url", ""),
+            "local_model": getattr(cfg, "local_model", ""),
             "providers": [
                 {
                     "id": pid,
@@ -1177,7 +1182,24 @@ class Engine:
             ],
             "key_status": st.get(cfg.api_key_env, {}),
             "env_path": str(self._env_path()),
+            # 本地推理节点熔断状态：只读探测 evotrader 的 sim.llm 模块。
+            # 跨项目导入失败时返回 None（页面不显示），绝不影响控制台自身运行。
+            "circuit": self._local_circuit_status(),
         }
+
+    @staticmethod
+    def _local_circuit_status() -> dict | None:
+        """读取本地大模型端点熔断状态（只读）。取不到返回 None。"""
+        try:
+            import sys
+            from pathlib import Path as _P
+            root = _P(__file__).resolve().parents[2] / "evotrader-v2"
+            if root.exists() and str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            from sim import llm as sim_llm  # type: ignore
+            return sim_llm.circuit_status()
+        except Exception:  # noqa: BLE001 - 熔断状态仅展示用，取不到就隐藏
+            return None
 
     def set_ai_config(self, payload: dict) -> dict:
         """弹窗保存：改开关 / provider / base_url / model / key，立刻生效。
@@ -1216,6 +1238,15 @@ class Engine:
                 new.max_tokens = max(128, min(8000, int(payload.get("max_tokens"))))
             except (TypeError, ValueError):
                 raise ValueError("max_tokens 必须是 128~8000 的整数") from None
+        # 快慢分级 + 本地推理节点（收口自 evotrader-v2，改完热生效、无需重启）
+        if "fast_model" in payload:
+            new.fast_model = str(payload.get("fast_model") or "").strip()
+        if "reasoning_model" in payload:
+            new.reasoning_model = str(payload.get("reasoning_model") or "").strip()
+        if "local_base_url" in payload:
+            new.local_base_url = str(payload.get("local_base_url") or "").strip()
+        if "local_model" in payload:
+            new.local_model = str(payload.get("local_model") or "").strip()
 
         res = new.resolved()
         if new.enabled and not res["base_url"]:
@@ -1244,6 +1275,12 @@ class Engine:
                 "model": new.model,
                 "timeout_sec": new.timeout_sec,
                 "max_tokens": new.max_tokens,
+                # 进化交易侧实时读取这几项（profile_sync），必须一起落盘
+                "fast_model": new.fast_model,
+                "reasoning_model": new.reasoning_model,
+                "local_base_url": new.local_base_url,
+                "local_model": new.local_model,
+                "api_key_env": new.api_key_env,
             }
             self._save_state()
 
