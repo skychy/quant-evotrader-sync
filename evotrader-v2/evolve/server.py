@@ -131,14 +131,19 @@ def ensure_env_guard(workdir: Path, env_kind: str, config_path: str | Path) -> N
 
 
 def _console_base_from_main_config(doc: dict, env_kind: str) -> str:
-    """由主配置 api.host/port 推导控制台只读聚合地址（仅本机回环）。"""
+    """由主配置 api.host/port 推导控制台只读聚合地址（仅本机回环）。
+
+    **实盘硬隔离红线**：8777（evotrader）的自动推送目标**唯一**指向
+    ``http://127.0.0.1:8788``（模拟盘），禁止后台无人值守自动向 8787
+    实盘推送或覆盖策略。即便主配置误判为 live，也强制回落到 8788。
+    实盘晋升只能由人工显式审批通道（QQ「晋升 <编号>」或 Web「晋升至实盘」）触发。
+    """
     api = doc.get("api") if isinstance(doc.get("api"), dict) else {}
     host = str(api.get("host") or "").strip()
-    port = api.get("port")
     if not host or host in ("0.0.0.0", "::", "[::]"):
         host = "127.0.0.1"
-    if not port:
-        port = 8787 if env_kind == "live" else 8788
+    # 硬隔离：evolve 只读聚合/推送一律指向 8788 模拟盘
+    port = 8788
     try:
         port = int(port)
     except (TypeError, ValueError):

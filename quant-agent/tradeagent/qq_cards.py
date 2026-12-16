@@ -32,6 +32,11 @@ ACT_POS = "positions"
 ACT_TRADES = "trades"
 ACT_CONFIRM = "confirm"
 ACT_CANCEL = "cancel"
+# v2 新增：实盘晋升高危确认
+ACT_PROMOTE_CONFIRM = "promote_confirm"
+
+# 卡片底部中文快捷提示（数字快捷接力 60 秒）
+SHORTCUT_HINT = "回复：1 查持仓 ｜ 2 净值图 ｜ 3 进化进度"
 
 # QQ 官方 Markdown 渲染器敏感字符（未闭合的 * _ ~ ` < > 等）
 _MD_SPECIAL = re.compile(r"([*_~`<>])")
@@ -222,7 +227,7 @@ def card_status_md(*, state: dict, ladder: dict | None = None,
         bullets.append("最新信号：" + " · ".join(sigs[:5]))
     return build_md_card(title="账户概览", env_tag=tag, summary_quote=quote,
                          bullets=bullets,
-                         footer_hint="发送 /pos 看持仓 · /trades 看成交")
+                         footer_hint="回复 1 查持仓 ｜ 2 净值图 ｜ 3 进化进度")
 
 
 def card_positions_md(*, state: dict, env: str = "sim") -> dict:
@@ -251,7 +256,7 @@ def card_positions_md(*, state: dict, env: str = "sim") -> dict:
                        f"浮盈 {upnl:+.2f}U{r_txt} {stop_txt}")
     return build_md_card(title=f"当前持仓 {len(pos)} 个", env_tag=tag,
                          bullets=bullets,
-                         footer_hint="发送 /trades 看最近成交")
+                         footer_hint="回复 2 看净值图 ｜ 3 看进化进度")
 
 
 def card_trades_md(*, data: dict, limit: int = 5, env: str = "sim") -> dict:
@@ -273,7 +278,7 @@ def card_trades_md(*, data: dict, limit: int = 5, env: str = "sim") -> dict:
                        + (f" · {reason}" if reason else ""))
     return build_md_card(title=f"最近 {len(trades)} 笔成交", env_tag=tag,
                          bullets=bullets,
-                         footer_hint="发送 /pos 看当前持仓")
+                         footer_hint="回复 1 查持仓 ｜ 2 看净值图")
 
 
 def card_trade_event_md(*, event: str, detail: str, env: str = "sim") -> dict:
@@ -285,7 +290,7 @@ def card_trade_event_md(*, event: str, detail: str, env: str = "sim") -> dict:
     }.get(event, "📌")
     return build_md_card(title=f"{icon} {event}", env_tag=tag,
                          summary_quote=detail,
-                         footer_hint="发送 /pos 看持仓 · /trades 看成交")
+                         footer_hint="回复 1 查持仓 ｜ 3 看进化进度")
 
 
 def card_risk_md(*, title: str, detail: str, env: str = "sim",
@@ -323,22 +328,22 @@ def card_evo_md(*, strategy_name: str, principle: str, metrics: dict,
     return build_md_card(title=f"进化优胜策略 {strategy_name}", env_tag=tag,
                          summary_quote=principle, bullets=bullets,
                          buttons=buttons,
-                         footer_hint="仅推模拟盘，实盘需人工晋升")
+                         footer_hint="仅推模拟盘，实盘需人工 4 位确认码晋升")
 
 
 def card_receipt_md(*, command: str, result: str, ok: bool = True,
                     env: str = "sim") -> dict:
-    """6. 指令操作回执卡（/pause /resume /close /lock /绑定成功）。"""
+    """6. 指令操作回执卡（暂停/恢复/平仓/锁定/绑定成功）。"""
     tag = _env_tag_str(env)
     icon = "✅" if ok else "❌"
     return build_md_card(title=f"{icon} {command}", env_tag=tag,
                          summary_quote=result,
-                         footer_hint="发送 /help 查看全部指令")
+                         footer_hint="回复 帮助 查看全部指令")
 
 
 def card_confirm_md(*, action: str, summary: str, env: str = "sim",
                     ttl_sec: float = 15.0) -> dict:
-    """7. 高危动作二次确认卡（红色警示，/panic 清仓、/unlock 解除熔断）。"""
+    """7. 高危动作二次确认卡（红色警示，全平/解锁/晋升实盘）。"""
     tag = _env_tag_str(env)
     buttons = [
         _btn("⚠️ 确认执行", ACT_CONFIRM, f"confirm:{action}"),
@@ -349,18 +354,57 @@ def card_confirm_md(*, action: str, summary: str, env: str = "sim",
                          bullets=[f"有效期 {ttl_sec:.0f} 秒，过期需重新发起",
                                   "此操作不可撤销，请确认无误"],
                          buttons=buttons,
-                         footer_hint="点击上方按钮或回复确认")
+                         footer_hint="点击上方按钮或回复确认码")
+
+
+def card_pin_confirm_md(*, action: str, summary: str, env: str = "sim",
+                        pin: str = "", ttl_sec: float = 30.0) -> dict:
+    """7b. 高危动作 4 位随机确认码卡（一键清仓/解锁/晋升/单币平仓）。
+
+    防误触：仅管理员精准回复该 4 位数字才执行。
+    """
+    tag = _env_tag_str(env)
+    return build_md_card(title="🚨 高危操作 · 4 位确认码", env_tag=tag,
+                         summary_quote=summary,
+                         bullets=[f"请在 **{ttl_sec:.0f} 秒**内精准回复确认码",
+                                  f"确认码：**{pin}**（仅本人可见，请勿外传）",
+                                  "输入错误或不回复则自动失效"],
+                         footer_hint="回复该 4 位数字执行，回复「取消」中止")
+
+
+def card_promote_confirm_md(*, strategy_name: str, preview: dict,
+                            env: str = "sim", pin: str = "",
+                            ttl_sec: float = 30.0) -> dict:
+    """7c. 晋升实盘高危确认卡：样本外 + 模拟实测 + 50U 棘轮 + 10x 红线。"""
+    tag = _env_tag_str(env)
+    m = preview.get("metrics") or {}
+    oos = preview.get("oos") or m.get("oos") or {}
+    sim = m.get("sim") or {}
+    payoff = float(m.get("payoff_ratio") or m.get("payoff") or 0)
+    win = float(m.get("win_rate") or 0) * 100
+    bullets = [
+        f"样本外：胜率 {float(oos.get('win_rate_pct', win) or 0):.1f}% · "
+        f"回撤 {float(oos.get('max_dd_pct', 0) or 0):.1f}%",
+        f"模拟实测：净盈亏 {float(sim.get('net', 0) or 0):+.2f}U · "
+        f"盈亏比 {float(sim.get('payoff', payoff) or 0):.2f}",
+        "实盘红线：50U 棘轮上限 · 10x 杠杆上限 · 单笔风险 ≤2% · 回撤 ≤6%",
+        f"确认码：**{pin}**（{ttl_sec:.0f} 秒内有效）",
+    ]
+    return build_md_card(title=f"🚨 晋升实盘确认 · {strategy_name}", env_tag=tag,
+                         summary_quote="仅管理员输入 4 位确认码后写入 8787 待命槽位",
+                         bullets=bullets,
+                         footer_hint="回复该 4 位数字执行，回复「取消」中止")
 
 
 def card_help_md(*, help_text: str, env: str = "sim") -> dict:
-    """8. 帮助菜单卡：分组指令手册。"""
+    """8. 帮助菜单卡：全中文免斜杠指令手册。"""
     tag = _env_tag_str(env)
     lines = [ln.strip() for ln in str(help_text or "").splitlines() if ln.strip()]
     groups: list[str] = []
     cur = ""
     for ln in lines:
         if ln.startswith("📊") or ln.startswith("🔧") or ln.startswith("⚠️") \
-                or ln.startswith("❓") or ln.startswith("【"):
+                or ln.startswith("❓") or ln.startswith("【") or ln.startswith("🤖"):
             if cur:
                 groups.append(cur)
             cur = ln
@@ -370,8 +414,9 @@ def card_help_md(*, help_text: str, env: str = "sim") -> dict:
             cur = ln
     if cur:
         groups.append(cur)
-    return build_md_card(title="指令手册", env_tag=tag, bullets=groups or lines,
-                         footer_hint="指令不区分大小写")
+    return build_md_card(title="指令手册（纯中文免斜杠）", env_tag=tag,
+                         bullets=groups or lines,
+                         footer_hint="指令不区分大小写 · 卡片底部可回复 1/2/3 快捷路由")
 
 
 def card_logs_md(*, logs: list[str], env: str = "sim",
@@ -382,7 +427,7 @@ def card_logs_md(*, logs: list[str], env: str = "sim",
     if not picked:
         return build_md_card(title="最近日志", env_tag=tag,
                              summary_quote="暂无日志",
-                             footer_hint="发送 /status 看账户状态")
+                             footer_hint="回复 状态 看账户状态")
     return build_md_card(title=f"最近 {len(picked)} 条日志", env_tag=tag,
                          bullets=picked,
                          footer_hint="日志已脱敏转义，外链已去链")
@@ -551,6 +596,9 @@ class InteractionRouter:
             return "已取消。"
         # 普通动作
         if action == ACT_PROMOTE:
+            return self.proc.handle(f"晋升 {key}", openid)
+        if action == ACT_PROMOTE_CONFIRM:
+            # 晋升确认按钮：直接生成 4 位 PIN 确认卡（二次防误触）
             return self.proc.handle(f"晋升 {key}", openid)
         if action == ACT_DETAIL:
             return self.proc.handle(f"明细 {key}", openid)

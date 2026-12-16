@@ -49,6 +49,8 @@ DANGEROUS_CMDS = {
     "open_manual",
     "set_risk_budget",
     "withdraw_principal",
+    # QQ v2 新增：策略人工晋升实盘（写入 live 待命库，受 11 项硬红线与总开关保护）
+    "promote_to_live",
 }
 CMD_TTL = 60
 
@@ -655,6 +657,17 @@ def make_handler(engine: Engine, cfg: Config):
                     since = int((qs.get("since") or ["0"])[0] or 0)
                     self._send(200, {"alerts": engine.alerts_since(since)})
                     return
+                if path == "/api/evo/strategies":
+                    # QQ 晋升预览 / 暗色看板：读取指定环境策略库（默认 sim）。
+                    # 仅返回库条目，绝不触发任何写操作（硬隔离只读）。
+                    try:
+                        from . import evo_registry  # noqa: PLC0415
+                        env = str((qs.get("env") or ["sim"])[0])
+                        items = evo_registry.load_evo_strategies(env)
+                        self._send(200, {"ok": True, "env": env, "strategies": items})
+                    except Exception as exc:  # noqa: BLE001
+                        self._send(500, {"ok": False, "error": str(exc)})
+                    return
                 if path == "/api/trades":
                     # 交易流水：每笔赚了多少亏了多少。
                     # stats 给汇总（一共赚/亏、胜率、最大单笔），trades 给明细。
@@ -1105,6 +1118,10 @@ def make_handler(engine: Engine, cfg: Config):
                     self._send(400, {"error": f"未知指令 {cmd}"})
                     return
                 code = str(body.get("code") or "")
+                # v2：本地 4 位 PIN 已在 QQ 端二次确认，标记 confirmed 直接执行。
+                # 仅持有 token 的进程可用（_auth_ok 已把关），避免绕过 server 确认。
+                confirmed = bool(body.get("confirmed"))
+                item: dict | None = None
 
                 # 免二次确认指令：直接执行（急停场景，暴跌时来不及输入验证码）
                 if not code and cmd in SKIP_CONFIRM_CMDS:
@@ -1112,7 +1129,10 @@ def make_handler(engine: Engine, cfg: Config):
                     self._send(200, {"ok": True, "result": "已受理，下个 tick 执行"})
                     return
 
-                if not code:
+                if not code and confirmed:
+                    # PIN 已在本地消费：构造 item 直接进入执行段
+                    item = {"cmd": cmd, "payload": body.get("payload") or {}}
+                elif not code:
                     confirm_code = f"{random.randint(0, 9999):04d}"
                     with lock:
                         now = time.time()
@@ -1135,15 +1155,16 @@ def make_handler(engine: Engine, cfg: Config):
                     return
 
                 with lock:
-                    item = pending.get(code)
-                    if item and item["expire"] < time.time():
-                        pending.pop(code, None)
-                        item = None
-                    if item and item["cmd"] != cmd:
-                        item = None
-                    if item:
-                        pending.pop(code, None)
-                if not item:
+                    if not confirmed:
+                        item = pending.get(code)
+                        if item and item["expire"] < time.time():
+                            pending.pop(code, None)
+                            item = None
+                        if item and item["cmd"] != cmd:
+                            item = None
+                        if item:
+                            pending.pop(code, None)
+                if not item and not confirmed:
                     self._send(400, {"error": "确认码无效或已过期"})
                     return
 
@@ -1160,6 +1181,44 @@ def make_handler(engine: Engine, cfg: Config):
                         self._send(400, {"error": str(exc)})
                         return
                     self._send(200, {"ok": True, "result": result, "slot": result})
+                    return
+
+                if cmd == "promote_to_live":
+                    # 人工显式审批晋升：把 sim 库策略复制到 live 待命库（受总开关与硬红线保护）。
+                    payload = dict(item["payload"] or {})
+                    name = str(payload.get("name") or "")
+                    if not name:
+                        self._send(400, {"error": "必须指定要晋升的策略名"})
+                        return
+                    try:
+                        from . import evo_registry  # noqa: PLC0415
+                        result = evo_registry.promote_to_live(name)
+                        if result is None:
+                            self._send(404, {"error": f"策略 {name} 不在模拟盘库"})
+                            return
+                        self._send(200, {"ok": True, "env": "live",
+                                         "result": f"已晋升 {name} 至实盘待命库（受 11 项硬红线保护）",
+                                         "strategy": result})
+                    except Exception as exc:  # noqa: BLE001
+                        self._send(500, {"ok": False, "error": str(exc)})
+                    return
+
+                if cmd == "close_slot":
+                    # 单币平仓：payload 可能带 symbol（QQ 中文别名），按 symbol 解析槽位。
+                    payload = dict(item["payload"] or {})
+                    sym = str(payload.get("symbol") or "")
+                    slot_id = str(payload.get("slot") or "")
+                    if sym and not slot_id:
+                        for s in engine.slots:
+                            if str(getattr(s, "symbol", "")) == sym:
+                                slot_id = s.id
+                                break
+                        if not slot_id:
+                            self._send(400, {"error": f"未找到 {sym} 对应槽位"})
+                            return
+                        payload["slot"] = slot_id
+                    engine.submit_command({"cmd": cmd, "payload": payload})
+                    self._send(200, {"ok": True, "result": "已受理，下个 tick 执行"})
                     return
 
                 if cmd == "set_risk_budget":

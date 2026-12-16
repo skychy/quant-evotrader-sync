@@ -171,6 +171,82 @@ class QQClient:
             "media": {"file_info": file_info},
         }, timeout=self.timeout)
 
+    # ---------------------------------------------------------- 富媒体上传
+    def upload_media(self, target_type: str, openid: str, png_bytes: bytes) -> str:
+        """上传图片到单聊/群聊富媒体接口，返回 ``qqbot-media://`` 引用。
+
+        对接 ``POST /v2/users/{openid}/files``（file_type=1, srv_send_msg=false）。
+        仅上传，不发送；引用供 Markdown 卡片内嵌（``![alt](qqbot-media://<ref>)``）。
+        失败抛 RuntimeError，由调用方降级纯文本。
+        """
+        kind = str(target_type or "user").lower()
+        if kind not in ("user", "group"):
+            raise ValueError("推送目标类型必须是 user 或 group")
+        if not openid:
+            raise ValueError("推送目标 OpenID 为空")
+        if not png_bytes:
+            raise ValueError("图片内容为空")
+        if len(png_bytes) > 5 * 1024 * 1024:
+            raise ValueError("图片超过 5MB 上限，请缩小尺寸")
+        esc = urllib.parse.quote(openid, safe="")
+        upload_path = (f"/v2/users/{esc}/files" if kind == "user"
+                       else f"/v2/groups/{esc}/files")
+        import base64  # noqa: PLC0415
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        up = self._authorized(upload_path, {
+            "file_type": 1,
+            "file_name": f"rich_{int(time.time() * 1000)}.png",
+            "file_data": b64,
+            "srv_send_msg": False,
+        }, timeout=self.timeout)
+        file_info = str(up.get("file_info") or "")
+        if not file_info:
+            raise RuntimeError(f"QQ 富媒体上传未返回 file_info：{up}")
+        return file_info
+
+    def send_md_card_with_media(self, target_type: str, openid: str, payload: dict,
+                                *, media_ref: str = "", alt: str = "图表",
+                                fallback_text: str = "") -> dict:
+        """发送 Markdown 卡片，顶部嵌入 ``qqbot-media://`` 图片（图文合一）。
+
+        在卡片 content 最前面插入 ``![alt](qqbot-media://<ref>)``。
+        上传或发送失败时由调用方降级纯文本卡片（send_md_card 三级降级）。
+        """
+        from . import qq_cards  # noqa: PLC0415
+        md = dict(payload.get("markdown") or {})
+        content = str(md.get("content") or "")
+        if media_ref:
+            img = f"![{alt}](qqbot-media://{media_ref})"
+            content = img + "\n\n" + content
+        merged = {"msg_type": 2, "markdown": dict(md)}
+        merged["markdown"]["content"] = content[:4000]
+        return self.send_md_card(target_type, openid, merged,
+                                 fallback_text=fallback_text)
+
+    def sync_bot_menus(self) -> bool:
+        """尝试注册 4 个底部持久化快捷菜单（权限受限时静默降级）。
+
+        返回 True 表示已注册，False 表示静默降级（不抛错）。
+        """
+        menus = [
+            {"name": "📊 账户战报", "data": "状态", "type": 1, "icon": ""},
+            {"name": "💼 实时持仓", "data": "持仓", "type": 1, "icon": ""},
+            {"name": "📈 净值曲线", "data": "净值图", "type": 1, "icon": ""},
+            {"name": "🧬 进化进度", "data": "进化", "type": 1, "icon": ""},
+        ]
+        try:
+            token = self.access_token()
+            # POST /v2/commands（菜单注册）—— 若无权限 QQ 返回错误，静默降级
+            _json_request(API_BASE + "/v2/commands",
+                          {"commands": menus},
+                          headers={"Authorization": f"QQBot {token}"},
+                          timeout=self.timeout)
+            log.info("QQ 底部菜单已注册（4 项）")
+            return True
+        except Exception as exc:  # noqa: BLE001 - 权限受限/接口不支持都静默降级
+            log.info("QQ 底部菜单注册降级（不报错）：%s", str(exc)[:120])
+            return False
+
     # -------------------------------------------------------------- 互动卡片
     def send_card(self, target_type: str, openid: str, ark: dict) -> dict:
         """发送官方互动卡片（msg_type=2, ark 含 keyboard 按钮）。
@@ -291,7 +367,14 @@ def notify_allowed(env: str, category: str, *, live_rule: str = "all",
 
 @dataclass
 class CommandProcessor:
-    """把 QQ 文本映射到 Agent HTTP API；所有控制类指令先本地确认。"""
+    """把 QQ 文本映射到 Agent HTTP API；所有控制类指令先本地确认。
+
+    v2 升级：
+      - 纯中文免斜杠主指令（帮助/状态/持仓/净值图/成交/进化/策略对比/暂停/恢复/
+        平仓/全部平仓/锁定/解锁/日志/晋升）；后台静默保留 /help、/status 英文别名。
+      - 数字快捷接力：卡片底部提示「回复 1/2/3」，管理员 60 秒内回复数字自动路由。
+      - 高危操作 4 位随机确认码：一键清仓/解锁/晋升实盘/单币平仓生成 30 秒有效 PIN。
+    """
 
     agent_url: str
     token: str = ""
@@ -299,11 +382,127 @@ class CommandProcessor:
     owner_openids: list[str] = field(default_factory=list)
     timeout: float = 12
     _pending: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 数字快捷接力：{openid: (expire, route_cmd)}
+    _relay: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # 4 位 PIN 确认：{pin: {cmd,payload,expire,summary,openid}}
+    _pin: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 55 分钟被动窗口配额保护
+    _quota: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 实盘待命槽位（晋升后写入 8787，受 11 项硬红线与总开关保护）
+    live_standby: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 晋升通道开关：仅管理员显式确认才写入 live 待命
+    promote_enabled: bool = True
 
     def __post_init__(self) -> None:
         self.agent_url = self.agent_url.rstrip("/")
         self.admin_openids = parse_openids(",".join(self.admin_openids))
         self.owner_openids = parse_openids(",".join(self.owner_openids))
+
+    # ---------------------------------------------------------- 数字快捷接力
+    def set_relay(self, openid: str, route_cmd: str, ttl: float = 60.0) -> None:
+        """为某管理员登记一个数字快捷路由（60 秒内回复 1/2/3 触发）。"""
+        if not openid or not route_cmd:
+            return
+        self._relay[openid] = (time.time() + float(ttl), route_cmd)
+
+    def pop_relay(self, openid: str) -> str | None:
+        """读取并消费该管理员的快捷路由；过期返回 None。"""
+        item = self._relay.pop(openid, None)
+        if not item:
+            return None
+        expire, route_cmd = item
+        if time.time() > expire:
+            return None
+        return route_cmd
+
+    def relay_hint(self, openid: str) -> str:
+        """生成卡片底部「回复 1/2/3」提示；无登记返回空串。"""
+        route_cmd = self.pop_relay(openid)
+        if not route_cmd:
+            return ""
+        # 由调用方在卡片 footer 渲染；此处只返回提示文本
+        return "回复：1 查持仓 ｜ 2 净值图 ｜ 3 进化进度"
+
+    # ---------------------------------------------------------- 4 位 PIN 确认
+    def _pin_begin(self, cmd: str, payload: dict, summary: str, *,
+                   openid: str = "", ttl: float = 30.0) -> str:
+        """生成 30 秒有效的 4 位随机数字确认码（高危操作防误触）。"""
+        pin = f"{random.randint(0, 9999):04d}"
+        now = time.time()
+        for k in [k for k, v in self._pin.items() if v["expire"] < now]:
+            self._pin.pop(k, None)
+        self._pin[pin] = {"cmd": cmd, "payload": payload,
+                          "expire": now + float(ttl),
+                          "summary": summary, "openid": openid}
+        return (f"{summary}\n"
+                f"⚠️ 高危操作，请精准回复确认码 **{pin}**（{ttl:.0f} 秒内有效）")
+
+    def _pin_consume(self, pin: str, openid: str = "") -> str | None:
+        """校验并消费 PIN；返回待执行指令的执行结果或错误文本。
+
+        发送 confirmed=True 让 server 直接执行（本地 PIN 已二次确认，
+        无需再走 server 的确认码，避免双重确认死循环）。
+        """
+        item = self._pin.pop(pin, None)
+        if not item:
+            return None
+        if item.get("openid") and openid and item["openid"] != openid:
+            return "确认码与发起人不一致，已拒绝。"
+        if time.time() > item["expire"]:
+            return "确认码已过期，请重新发起指令。"
+        cmd = item["cmd"]
+        payload = item["payload"]
+        try:
+            first = self.post("/api/command", {"cmd": cmd, "payload": payload,
+                                               "confirmed": True})
+            server_code = first.get("code")
+            if server_code:
+                done = self.post("/api/command", {"cmd": cmd, "code": server_code,
+                                                  "payload": payload})
+                return self._format_result(done)
+            return self._format_result(first)
+        except Exception as exc:  # noqa: BLE001
+            return f"执行失败：{exc}"
+
+    # ---------------------------------------------------------- 实盘隔离晋升
+    def _promote_preview(self, name: str) -> dict | None:
+        """读取 sim 库策略 + 模拟实测 + 50U 棘轮 + 10x 红线预览（供确认卡）。"""
+        try:
+            strategies = self.get("/api/evo/strategies?env=sim").get("strategies") or []
+        except Exception:  # noqa: BLE001
+            strategies = []
+        for it in strategies:
+            if str(it.get("name") or "") == name or str(it.get("id") or "") == name:
+                return it
+        return None
+
+    def _cmd_promote(self, name: str, openid: str) -> str:
+        """晋升 <策略编号>：仅管理员，生成高危确认码后写 live 待命槽位。
+
+        二次确认卡展示：样本外 + 模拟实测 + 实盘 50U 棘轮上限与 10x 红线。
+        仅在管理员输入 4 位随机确认码后才写入 8787 实盘待命槽位。
+        """
+        if not self._is_admin(openid):
+            return "只有白名单管理员可以晋升策略至实盘。"
+        if not self.promote_enabled:
+            return "实盘晋升通道已锁定（需人工在 Web 控制台解锁）。"
+        item = self._promote_preview(name)
+        if item is None:
+            return f"策略「{name}」不在模拟盘库，无法晋升。"
+        # 样本外 + 模拟实测摘要
+        metrics = item.get("metrics") or {}
+        oos = item.get("oos") or metrics.get("oos") or {}
+        sim = metrics.get("sim") or {}
+        summary = (
+            f"策略 {item.get('name')}\n"
+            f"样本外：胜率 {float(oos.get('win_rate_pct', metrics.get('win_rate', 0)) or 0):.1f}% · "
+            f"回撤 {float(oos.get('max_dd_pct', 0) or 0):.1f}%\n"
+            f"模拟实测：净盈亏 {float(sim.get('net', 0) or 0):+.2f}U · "
+            f"盈亏比 {float(sim.get('payoff', metrics.get('payoff_ratio', 0)) or 0):.2f}\n"
+            f"实盘红线：50U 棘轮上限 · 10x 杠杆上限 · 单笔风险 ≤2%"
+        )
+        return self._pin_begin("promote_to_live", {"name": item.get("name")},
+                               summary, openid=openid, ttl=30.0)
 
     def _is_admin(self, openid: str) -> bool:
         """白名单鉴权：admin_openids ∪ owner_openids 才可执行控制指令。"""
@@ -491,8 +690,10 @@ class CommandProcessor:
         return "\n".join(lines)
 
     def _cmd_chart(self) -> str:
-        """净值图：返回占位文本，实际 PNG 由上层 chart_png() 取回并发送。"""
-        return "__CHART__"
+        """净值图：返回占位文本，实际 PNG 由上层 chart_png() 取回并发送。
+        富媒体模式返回 __CHART_RICH__，由 qq_service 走图文合一卡片。
+        """
+        return "__CHART_RICH__"
 
     def chart_png(self, *, days: int = 7) -> bytes | None:
         """取最近 N 天权益曲线 PNG（拿不到返回 None，上层降级为文本）。"""
@@ -507,23 +708,37 @@ class CommandProcessor:
         return "\n".join(rows[-n:]) if rows else "暂无 WARNING/ERROR 日志"
 
     def _cmd_evo(self) -> str:
-        data = self.get("/api/strategies")
-        items = [i for i in (data.get("items") or [])
-                 if i.get("source") == "evotrader"]
+        data = self.get("/api/evo/strategies?env=sim")
+        items = data.get("strategies") or []
         if not items:
             return "策略库暂无进化策略。"
-        lines = [f"进化策略 {len(items)} 条："]
-        for i in items:
-            m = i.get("metrics") or {}
-            lines.append(f"{i.get('name')} 胜率 {float(m.get('win_rate') or 0)*100:.0f}% "
-                         f"Sharpe {float(m.get('sharpe') or 0):.2f}")
-        return "\n".join(lines)
+        # 有策略 → 返回看板标记，由 qq_service 生成暗色看板长图 + 图文合一
+        return "__EVO_DASH__"
 
     def _cmd_close(self, token: str) -> str:
         slots = self._slots()
         sid = self._slot(token, slots)
         return self._format_result(self.post("/api/command",
                                              {"cmd": "close_slot", "payload": {"slot": sid}}))
+
+    def _cmd_close_pin(self, symbol: str, openid: str) -> str:
+        """单币种手动平仓：高危 PIN（30 秒有效），防误触。"""
+        if not self._is_admin(openid):
+            return "只有白名单管理员可以平仓。"
+        return self._pin_begin("close_slot", {"symbol": symbol},
+                               f"⚠️ 将市价平仓 {symbol}", openid=openid, ttl=30.0)
+
+    def _cmd_compare(self) -> str:
+        """策略对比：前 5 名高盈亏比进化策略的暗色看板预览。"""
+        try:
+            data = self.get("/api/evo/strategies?env=sim")
+        except Exception:  # noqa: BLE001
+            data = {}
+        items = data.get("strategies") or []
+        if not items:
+            return "策略库暂无进化策略，无法对比。"
+        # 有策略 → 返回看板标记，由 qq_service 生成暗色看板长图 + 图文合一
+        return "__EVO_DASH__"
 
     def _cmd_lock(self, token: str, mins: float) -> str:
         slots = self._slots()
@@ -551,48 +766,63 @@ class CommandProcessor:
     @staticmethod
     def help() -> str:
         return (
-            "TradeQuant QQ 指令（/命令 或中文短语均可）：\n"
+            "🤖 QQ 机器人指令（纯中文免斜杠，/命令 亦兼容）：\n"
             "【查看】\n"
-            "/status 状态 — 权益·棘轮轮次·槽位·最新信号\n"
-            "/pos 持仓 — 币种/方向/均价/浮盈/R倍数/止损位\n"
-            "/pnl 战绩 — 胜率·盈亏比·划转保本\n"
-            "/trades [N] 明细 — 最近 N 笔（默认5）退出原因与R\n"
-            "/chart 净值图 — 7日权益曲线图片\n"
-            "/logs [N] 日志 — 最近N行告警（默认15）\n"
-            "/evo 进化 — 策略库进化策略\n"
-            "【操作】需白名单\n"
-            "/close <币种> 平仓 — 单币市价平仓\n"
-            "/lock <币种> <分钟> 锁定 — 临时禁止该币开仓\n"
-            "/pause 暂停 · /resume 恢复\n"
-            "/unlock CONFIRM 解锁 · /panic CONFIRM 一键清仓\n"
+            "状态 / 战报 — 权益·棘轮轮次·槽位·最新信号\n"
+            "持仓 / 单子 — 币种/方向/均价/浮盈/R倍数/止损位\n"
+            "净值图 / 曲线 — 7日权益曲线图片\n"
+            "成交 [N] — 最近 N 笔（默认5）退出原因与R\n"
+            "战绩 — 胜率·盈亏比·划转保本\n"
+            "日志 [N] — 最近N行告警（默认15）\n"
+            "进化 / 进化进度 — 策略库进化策略\n"
+            "策略对比 — 前5名高盈亏比基因\n"
+            "【操作】需白名单 + 4位确认码\n"
+            "平仓 <币种> — 市价平仓（平大饼/平以太/平索尔 别名）\n"
+            "全部平仓 / 一键清仓 — 平掉当前环境全部持仓（高危PIN）\n"
+            "锁定 <币种> <分钟> — 临时禁止该币开仓\n"
+            "暂停 / 恢复 — 暂停或恢复开仓\n"
+            "解锁 — 解除熔断（高危PIN）\n"
+            "晋升 <策略编号> — 模拟盘策略人工晋升实盘（高危PIN）\n"
             "【其他】\n"
-            "策略 / 新闻 / 预算 [金额] / 盈利倍数 [数字]\n"
-            "改 <槽位> fast=20 slow=60 · 切换 <槽位> <策略>\n"
-            "启用/停用/平仓 <槽位|全部> · 开仓 <槽位> <long|short> [风险]\n"
             "我的ID / 群ID（获取 OpenID）\n"
-            "控制类指令需要回复确认码或点按钮二次确认。"
+            "卡片底部可回复 1/2/3 快速路由（60秒内有效）\n"
+            "高危操作需精准回复4位确认码（30秒内有效）。"
         )
 
     def handle(self, text: str, openid: str) -> str:
         text = str(text or "").strip()
         if not text:
             return self.help()
+        admin = self._is_admin(openid)
+        # ── 数字快捷接力：卡片底部「回复 1/2/3」，60 秒内自动路由 ──
+        if text in ("1", "2", "3") and admin:
+            route = self.pop_relay(openid)
+            if route:
+                return self.handle(route, openid)
+        # ── 4 位 PIN 精准回复（高危操作二次确认）──
+        if re.fullmatch(r"\d{4}", text):
+            out = self._pin_consume(text, openid)
+            if out is not None:
+                return out
         confirmed = self._confirmed(text)
         if confirmed is not None:
             return confirmed
-        admin = self._is_admin(openid)
         try:
-            if text in ("帮助", "help", "/help", "？", "?"):
-                return self.help()
-            # ── 新指令集（兼容 /命令 与中文短语）──
+            # ── 全中文免斜杠主指令（后台保留英文斜杠别名兼容）──
             low = text.lower()
-            if low in ("/status", "状态"):
+            if low in ("帮助", "菜单", "help", "/help", "？", "?"):
+                return self.help()
+            # 状态 / 战报
+            if low in ("/status", "状态", "战报", "账户战报", "账户", "状态战报"):
                 return self._cmd_status()
-            if low in ("/pos", "持仓"):
+            # 持仓 / 单子
+            if low in ("/pos", "持仓", "单子", "我的持仓", "实时持仓"):
                 return self._cmd_pos()
-            if low in ("/pnl", "战绩"):
-                return self._cmd_pnl()
-            if low.startswith(("/trades", "明细")):
+            # 净值图 / 曲线
+            if low in ("/chart", "净值图", "曲线", "净值曲线", "7日净值"):
+                return self._cmd_chart()
+            # 成交
+            if low.startswith(("/trades", "成交", "明细")):
                 parts = text.split()
                 n = 5
                 if len(parts) > 1:
@@ -601,8 +831,68 @@ class CommandProcessor:
                     except ValueError:
                         pass
                 return self._cmd_trades(n)
-            if low in ("/chart", "净值图"):
-                return self._cmd_chart()
+            # 战绩
+            if low in ("/pnl", "战绩", "绩效"):
+                return self._cmd_pnl()
+            # 进化 / 进化进度
+            if low in ("/evo", "进化", "进化进度", "🧬 进化进度"):
+                return self._cmd_evo()
+            # 策略对比
+            if low in ("策略对比", "策略", "对比", "📊 策略对比"):
+                return self._cmd_compare()
+            # 暂停
+            if low in ("/pause", "暂停", "暂停开仓", "⏸ 暂停"):
+                if not admin:
+                    return "只有白名单管理员可以暂停开仓。"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "disable_strategy", "payload": {}}))
+            # 恢复
+            if low in ("/resume", "恢复", "恢复开仓", "▶ 恢复"):
+                if not admin:
+                    return "只有白名单管理员可以恢复开仓。"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "enable_strategy", "payload": {}}))
+            # 平仓 <币种>（支持中文别名 平大饼/平以太/平索尔）
+            if low.startswith(("/close", "平仓")) or text.startswith(("平大饼", "平以太", "平索尔")):
+                if not admin:
+                    return "只有白名单管理员可以平仓。"
+                alias = {"平大饼": "BTC/USDT:USDT", "平以太": "ETH/USDT:USDT",
+                         "平索尔": "SOL/USDT:USDT"}
+                sym = ""
+                for k, v in alias.items():
+                    if text.startswith(k):
+                        sym = v
+                        break
+                parts = text.split()
+                if not sym and len(parts) < 2:
+                    return "用法：平仓 BTC（平掉该币种持仓）或「平大饼/平以太/平索尔」"
+                sym = sym or parts[1]
+                return self._cmd_close_pin(sym, openid)
+            # 全部平仓 / 一键清仓（高危 PIN）
+            if low.startswith(("/panic", "全部平仓", "一键清仓", "一键全部平仓")):
+                if not admin:
+                    return "只有白名单管理员可以一键清仓。"
+                return self._pin_begin("close_all", {}, "🚨 一键清仓：将平掉当前环境全部持仓",
+                                        openid=openid, ttl=30.0)
+            # 锁定
+            if low.startswith(("/lock", "锁定")):
+                if not admin:
+                    return "只有白名单管理员可以锁定币种。"
+                parts = text.split()
+                if len(parts) < 3:
+                    return "用法：锁定 BTC 30（锁定该币种开仓 N 分钟）"
+                try:
+                    mins = float(parts[2])
+                except ValueError:
+                    return "分钟数必须是数字，例如：锁定 BTC 30"
+                return self._cmd_lock(parts[1], mins)
+            # 解锁（高危 PIN）
+            if low.startswith(("/unlock", "解锁")):
+                if not admin:
+                    return "只有白名单管理员可以解锁。"
+                return self._pin_begin("reset_breaker", {}, "🚨 解除熔断：恢复开仓链路",
+                                        openid=openid, ttl=30.0)
+            # 日志
             if low.startswith(("/logs", "日志")):
                 parts = text.split()
                 n = 15
@@ -612,50 +902,15 @@ class CommandProcessor:
                     except ValueError:
                         pass
                 return self._cmd_logs(n)
-            if low in ("/evo", "进化"):
-                return self._cmd_evo()
-            if low.startswith(("/close", "平仓")):
+            # 晋升 <策略编号>（高危 PIN）
+            if text.startswith(("晋升 ", "晋升")) or low.startswith("/promote"):
                 if not admin:
-                    return "只有白名单管理员可以平仓。"
+                    return "只有白名单管理员可以晋升策略至实盘。"
                 parts = text.split()
-                if len(parts) < 2:
-                    return "用法：/close BTC（平掉该币种持仓）"
-                return self._cmd_close(parts[1])
-            if low.startswith(("/lock", "锁定")):
-                if not admin:
-                    return "只有白名单管理员可以锁定币种。"
-                parts = text.split()
-                if len(parts) < 3:
-                    return "用法：/lock BTC 30（锁定该币种开仓 N 分钟）"
-                try:
-                    mins = float(parts[2])
-                except ValueError:
-                    return "分钟数必须是数字，例如：/lock BTC 30"
-                return self._cmd_lock(parts[1], mins)
-            if low in ("/pause", "暂停"):
-                if not admin:
-                    return "只有白名单管理员可以暂停开仓。"
-                return self._format_result(self.post("/api/command",
-                                                     {"cmd": "disable_strategy", "payload": {}}))
-            if low in ("/resume", "恢复"):
-                if not admin:
-                    return "只有白名单管理员可以恢复开仓。"
-                return self._format_result(self.post("/api/command",
-                                                     {"cmd": "enable_strategy", "payload": {}}))
-            if low.startswith(("/unlock", "解锁")):
-                if not admin:
-                    return "只有白名单管理员可以解锁。"
-                if not re.search(r"确认|confirm", text, re.I):
-                    return "高危动作，请回复：/unlock CONFIRM"
-                return self._format_result(self.post("/api/command",
-                                                     {"cmd": "reset_breaker", "payload": {}}))
-            if low.startswith(("/panic", "一键清仓")):
-                if not admin:
-                    return "只有白名单管理员可以一键清仓。"
-                if not re.search(r"确认|confirm", text, re.I):
-                    return "高危动作，请回复：/panic CONFIRM"
-                return self._format_result(self.post("/api/command",
-                                                     {"cmd": "close_all", "payload": {}}))
+                name = parts[1] if len(parts) > 1 else ""
+                if not name:
+                    return "用法：晋升 <策略编号>（或点卡片「晋升至实盘」按钮）"
+                return self._cmd_promote(name, openid)
             if text in ("我的ID", "我的id", "/myid", "myid"):
                 return (f"你的用户 OpenID：\n{openid}\n\n"
                         "单聊推送目标填写：user:" + openid)

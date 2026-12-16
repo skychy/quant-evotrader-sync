@@ -66,6 +66,22 @@ class TradeQQBot:
         self.cursor = self._load_cursor()
         self.ids_file = Path("data/qqbot_ids.json")
         self._push_task: asyncio.Task | None = None
+        # ── QQ 终极交互升级 v2 ──
+        self.rich_media = bool(getattr(q, "rich_media", True))
+        self.watchdog_interval = max(15, int(getattr(q, "watchdog_interval_sec", 60) or 60))
+        self.watchdog_stale = max(30, int(getattr(q, "watchdog_stale_sec", 120) or 120))
+        self.watchdog_cooldown = max(60, int(getattr(q, "watchdog_cooldown_sec", 900) or 900))
+        self._watchdog_last_alert = 0.0
+        self._watchdog_task: asyncio.Task | None = None
+        # 55 分钟被动窗口配额保护：持久化 (last_msg_id,last_msg_ts,msg_seq)
+        self.quota_file = Path("data/qqbot_quota.json")
+        self._quota = self._load_quota()
+        # 底部菜单注册（权限受限静默降级）
+        if bool(getattr(q, "bot_menus", True)):
+            try:
+                self.sender.sync_bot_menus()
+            except Exception as exc:  # noqa: BLE001
+                log.info("底部菜单注册静默降级：%s", str(exc)[:100])
 
     def _remember_id(self, kind: str, openid: str) -> None:
         """记录用户主动发消息时产生的 OpenID，供个人中心排查使用。"""
@@ -89,18 +105,36 @@ class TradeQQBot:
             async def on_ready(self) -> None:
                 log.info("QQ 官方机器人 WebSocket 已启动")
                 owner._push_task = asyncio.create_task(owner._push_loop())
+                owner._watchdog_task = asyncio.create_task(owner._watchdog_loop())
 
             async def on_c2c_message_create(self, message: Any) -> None:
                 oid = str((getattr(message.author, "user_openid", None)
                            or getattr(message.author, "id", "")) or "")
                 text = str(getattr(message, "content", "") or "").strip()
                 owner._remember_id("user", oid)
+                # 记录配额游标（55 分钟被动窗口）
+                owner._record_quota(str(getattr(message, "id", "") or ""),
+                                    str(getattr(message, "msg_seq", "") or ""))
                 # 未配置白名单时自动绑定首个私聊用户
                 bind = owner.processor.bind_owner(oid)
                 if bind:
                     await message.reply(content=bind)
                 log.info("收到 QQ 单聊：user_openid=%s content=%r", oid, text[:80])
                 reply = await asyncio.to_thread(owner.processor.handle, text, oid)
+                # 数字快捷接力：状态/战报/持仓等卡片底部提示，登记路由
+                if reply and not reply.startswith("__"):
+                    low = text.lower()
+                    if low in ("状态", "战报", "账户", "账户战报"):
+                        owner.processor.set_relay(oid, "持仓", 60.0)
+                    elif low in ("持仓", "单子", "实时持仓"):
+                        owner.processor.set_relay(oid, "净值图", 60.0)
+                # ── 富媒体图文合一（净值图 / 进化看板）──
+                if reply == "__CHART_RICH__":
+                    await owner._reply_chart_rich("user", oid, message)
+                    return
+                if reply == "__EVO_DASH__":
+                    await owner._reply_evo("user", oid, message)
+                    return
                 if reply == "__CHART__":
                     await owner._reply_chart("user", oid, message)
                     return
@@ -145,6 +179,12 @@ class TradeQQBot:
                         await interaction.reply(content="无权限：仅白名单可操作")
                     return
                 reply = await asyncio.to_thread(owner.router.route, action, key, oid)
+                if reply == "__CHART_RICH__":
+                    await owner._reply_chart_rich("user", oid, interaction)
+                    return
+                if reply == "__EVO_DASH__":
+                    await owner._reply_evo("user", oid, interaction)
+                    return
                 if reply == "__CHART__":
                     await owner._reply_chart("user", oid, interaction)
                     return
@@ -171,6 +211,13 @@ class TradeQQBot:
                     await message.reply(content=f"本群 OpenID：\n{group_oid}\n\n群推送目标填写：group:{group_oid}")
                     return
                 reply = await asyncio.to_thread(owner.processor.handle, text, oid)
+                # 富媒体图文合一（群聊同样支持）
+                if reply == "__CHART_RICH__":
+                    await owner._reply_chart_rich("group", group_oid, message)
+                    return
+                if reply == "__EVO_DASH__":
+                    await owner._reply_evo("group", group_oid, message)
+                    return
                 if owner._card_enabled():
                     try:
                         owner._reply_md("user", oid, reply)
@@ -217,11 +264,189 @@ class TradeQQBot:
             else:
                 await message.reply(content=err_txt)
 
+    async def _reply_chart_rich(self, target_type: str, openid: str,
+                                message: Any) -> None:
+        """7 日净值曲线 PNG 嵌入 Markdown 卡片顶部（图文合一，富媒体）。"""
+        png = await asyncio.to_thread(self.processor.chart_png, days=7)
+        if not png:
+            err_txt = "净值图生成失败：权益历史不足（已降级为文本）"
+            if self._card_enabled():
+                try:
+                    self._reply_md(target_type, openid, err_txt)
+                except Exception as exc:  # noqa: BLE001
+                    await message.reply(content=err_txt)
+            else:
+                await message.reply(content=err_txt)
+            return
+        try:
+            status = await asyncio.to_thread(self.processor.get, "/api/state")
+            env = self._env_kind()
+            text = (f"7 日净值曲线\n"
+                    f"权益 {status.get('equity')} USDT · 日初 {status.get('day_start_equity')} USDT\n"
+                    f"回复 1 查持仓 ｜ 2 净值图 ｜ 3 进化进度")
+            await asyncio.to_thread(self._reply_rich, target_type, openid, text,
+                                    env=env, png=png, alt="7日净值曲线")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("图文合一净值卡发送失败，降级纯文本：%s", exc)
+            try:
+                self._reply_md(target_type, openid,
+                               f"净值图：权益 {status.get('equity')} USDT")
+            except Exception:  # noqa: BLE001
+                await message.reply(content="净值图已生成，但发送失败")
+
+    async def _reply_evo(self, target_type: str, openid: str, message: Any) -> None:
+        """进化策略暗色看板长图 + 图文合一卡片（失败降级纯文本卡片）。"""
+        try:
+            strategies = (await asyncio.to_thread(
+                self.processor.get, "/api/evo/strategies?env=sim")).get("strategies") or []
+        except Exception as exc:  # noqa: BLE001
+            strategies = []
+            log.warning("读取进化策略失败：%s", exc)
+        if strategies:
+            sent = await asyncio.to_thread(self._reply_evo_dashboard,
+                                           target_type, openid, strategies)
+            if sent:
+                return
+        # 降级：文本卡片
+        text = "🧬 进化策略库：\n" + "\n".join(
+            f"- {s.get('name')} 盈亏比 "
+            f"{float((s.get('metrics') or {}).get('payoff_ratio') or 0):.2f}"
+            for s in strategies[:5]) or "策略库暂无进化策略"
+        if self._card_enabled():
+            try:
+                self._reply_md(target_type, openid, text)
+            except Exception as exc:  # noqa: BLE001
+                await message.reply(content=text[:1800])
+        else:
+            await message.reply(content=text[:1800])
+
     def _load_cursor(self) -> dict[str, Any]:
         try:
             return json.loads(self.cursor_file.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             return {"alert_id": 0, "news": {}, "alert_initialized": False}
+
+    # ---------------------------------------------------------- 55 分钟配额保护
+    def _load_quota(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.quota_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _save_quota(self) -> None:
+        try:
+            self.quota_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.quota_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._quota, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(tmp, self.quota_file)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("保存 QQ 配额游标失败：%s", exc)
+
+    def _record_quota(self, msg_id: str, msg_seq: str) -> None:
+        """记录管理员最近一次有效消息（被动窗口配额保护起点）。"""
+        try:
+            self._quota["last_msg_id"] = str(msg_id or "")
+            self._quota["last_msg_ts"] = time.time()
+            self._quota["msg_seq"] = str(msg_seq or "")
+            self._save_quota()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("记录 QQ 配额游标失败：%s", exc)
+
+    def _within_passive_window(self) -> bool:
+        """55 分钟内是否有管理员主动消息（被动窗口内优先走被动回复）。"""
+        ts = float(self._quota.get("last_msg_ts") or 0)
+        window_min = float(getattr(self.cfg.qq, "passive_window_min", 55.0) or 55.0)
+        return bool(ts and time.time() - ts < window_min * 60)
+
+    # ---------------------------------------------------------- 富媒体回复
+    def _reply_rich(self, target_type: str, openid: str, text: str,
+                    *, env: str = "", png: bytes | None = None,
+                    alt: str = "图表") -> None:
+        """富媒体图文合一回复：png 存在则上传并嵌入 qqbot-media://，失败降级文本卡片。"""
+        from . import qq_cards  # noqa: PLC0415
+        env_tag = ("🔵【模拟】" if env == "sim"
+                   else "🟢【实盘】" if env == "live" else "")
+        payload = qq_cards.text_to_md_card(text, env_tag=env_tag)
+        if png and self.rich_media:
+            try:
+                ref = self.sender.upload_media(target_type, openid, png)
+                self.sender.send_md_card_with_media(
+                    target_type, openid, payload, media_ref=ref, alt=alt,
+                    fallback_text=text)
+                return
+            except Exception as exc:  # noqa: BLE001 - 上传失败降级纯文本卡片
+                log.warning("富媒体上传失败，降级纯文本卡片：%s", str(exc)[:120])
+        self.sender.send_md_card(target_type, openid, payload,
+                                 fallback_text=text)
+
+    def _reply_evo_dashboard(self, target_type: str, openid: str,
+                             strategies: list[dict]) -> bool:
+        """进化策略暗色看板长图 + 图文合一卡片。返回是否已发送。"""
+        if not self.rich_media:
+            return False
+        try:
+            from . import qq_charts  # noqa: PLC0415
+            png = qq_charts.strategy_dashboard_png(strategies)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("暗色看板生成失败：%s", str(exc)[:100])
+            return False
+        if not png:
+            return False
+        try:
+            ref = self.sender.upload_media(target_type, openid, png)
+            text = "🧬 进化策略看板（前 5 名高盈亏比）\n样本外 + 模拟盘实测 · 晋升实盘需人工确认码"
+            from . import qq_cards  # noqa: PLC0415
+            payload = qq_cards.text_to_md_card(text, env_tag="🔵【模拟】")
+            self.sender.send_md_card_with_media(
+                target_type, openid, payload, media_ref=ref, alt="进化策略看板",
+                fallback_text=text)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("暗色看板发送失败，降级文本：%s", str(exc)[:100])
+            return False
+
+    # ---------------------------------------------------------- 心跳看门狗
+    def _probe_port(self, port: int) -> bool:
+        """只读探测单个端口：返回 True 表示数据新鲜（未断流）。
+
+        8777 用 /api/evolve/status（含 ts）；8787/8788 用 /api/state（含 last_eval_at
+        与 next_bar_at 佐证行情时效）。仅做只读 GET，绝不写。
+        """
+        import urllib.request  # noqa: PLC0415
+        probe = ("http://127.0.0.1:{}/api/evolve/status".format(port)
+                 if port == 8777 else
+                 "http://127.0.0.1:{}/api/state".format(port))
+        try:
+            with urllib.request.urlopen(probe, timeout=6) as resp:
+                import json  # noqa: PLC0415
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001 - 网络/HTTP 异常视为断流
+            return False
+        # 行情时效：state 带 last_eval_at / next_bar_at；evolve 带 ts
+        ts = float(data.get("ts")
+                   or data.get("last_eval_at")
+                   or data.get("updated_at") or 0)
+        if not ts:
+            # 无时间戳字段：服务在线即视为新鲜（HTTP 200 已证明进程活着）
+            return True
+        return (time.time() - ts) < self.watchdog_stale
+
+    async def _watchdog_loop(self) -> None:
+        """每 60 秒只读轮询 8777/8787/8788 数据时效，断流超 120 秒告警（15 分钟防抖）。"""
+        ports = (8777, 8787, 8788)
+        while True:
+            try:
+                stale = [p for p in ports if not self._probe_port(p)]
+                if stale and time.time() - self._watchdog_last_alert > self.watchdog_cooldown:
+                    self._watchdog_last_alert = time.time()
+                    msg = ("⚠️ 三端口心跳告警：端口 {} 数据断流超 {} 秒，"
+                           "请检查对应服务".format("、".join(map(str, stale)),
+                                                 self.watchdog_stale))
+                    await asyncio.to_thread(self._send_all, msg)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("心跳看门狗异常：%s", exc)
+            await asyncio.sleep(self.watchdog_interval)
 
     def _save_cursor(self) -> None:
         try:
@@ -262,6 +487,26 @@ class TradeQQBot:
                 log.warning("QQ 推送循环异常：%s", exc)
             await asyncio.sleep(15)
 
+    def _buffer_sim_alert(self, item: dict) -> None:
+        """模拟盘 55 分钟窗口外：非紧急告警缓冲到每日战报汇总，不单独推。"""
+        try:
+            buf_file = Path("data/qqbot_sim_buffer.json")
+            buf = json.loads(buf_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            buf = {"day": "", "items": []}
+        day = time.strftime("%Y-%m-%d")
+        if buf.get("day") != day:
+            buf = {"day": day, "items": []}
+        txt = str(item.get("text") or "")[:120]
+        if txt and txt not in buf["items"]:
+            buf["items"].append(txt)
+        try:
+            buf_file.parent.mkdir(parents=True, exist_ok=True)
+            buf_file.write_text(json.dumps(buf, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("缓冲模拟盘告警失败：%s", exc)
+
     def _push_digest(self) -> None:
         """每日战报：状态 + 持仓 + 近 5 笔成交，按分级通知路由（卡片化）。"""
         if not self._notify_ok("digest"):
@@ -275,6 +520,19 @@ class TradeQQBot:
                     f"权益 {status.get('equity')} USDT · 日初 {status.get('day_start_equity')} USDT\n"
                     f"持仓 {len(status.get('positions') or [])} 个 · "
                     f"{'DRY-RUN' if status.get('dry_run') else '实盘'}")
+            # 55 分钟窗口外模拟盘静默汇总：把缓冲的非紧急告警并入战报
+            if env == "sim":
+                try:
+                    buf_file = Path("data/qqbot_sim_buffer.json")
+                    buf = json.loads(buf_file.read_text(encoding="utf-8"))
+                    if buf.get("day") == time.strftime("%Y-%m-%d") and buf.get("items"):
+                        text += "\n汇总告警（被动窗口外）：\n" + "\n".join(
+                            f"- {x}" for x in buf["items"][-8:])
+                        buf["items"] = []
+                        buf_file.write_text(json.dumps(buf, ensure_ascii=False, indent=2),
+                                            encoding="utf-8")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("读取模拟盘缓冲失败：%s", exc)
             payload = qq_cards.text_to_md_card(text, env_tag=tag)
             for target in self.targets:
                 self.sender.send_md_card(target["type"], target["id"],
@@ -380,6 +638,15 @@ class TradeQQBot:
             card = item.get("card")
             if not self._notify_ok(self._alert_category(item)):
                 # 分级静默：模拟盘的普通开平仓不推，避免刷屏
+                self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
+                self._save_cursor()
+                continue
+            # 55 分钟被动窗口配额保护：模拟盘非紧急告警，超出窗口静默汇总至每日战报，
+            # 主动配额优先留给实盘熔断与里程碑告警。
+            if (self._env_kind() == "sim"
+                    and not self._within_passive_window()
+                    and self._alert_category(item) not in ("protection", "digest")):
+                self._buffer_sim_alert(item)
                 self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
                 self._save_cursor()
                 continue

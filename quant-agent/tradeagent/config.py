@@ -367,14 +367,26 @@ class QQCfg:
     # 实盘全量推送；模拟盘默认只推 protection 告警与每日 digest 战报
     notify_live: str = "all"          # all | protection,digest | none
     notify_sim: str = "protection,digest"
-    # 每日战报推送时刻（0-23 点；0 或负数表示关闭）
-    daily_report_hour: int = 8
-    # 每日战报推送时刻（0-23 点；0 或负数表示关闭）
-    daily_report_hour: int = 8
     # 每日战报推送时刻（24 小时制，0~23）；0 = 关闭每日战报
     daily_report_hour: int = 8
     # 高危动作二次确认有效期（秒）
     confirm_ttl_sec: float = 15.0
+    # ── QQ 机器人终极交互升级 v2 ──
+    # 数字快捷接力：卡片底部提示「回复 1/2/3」，管理员 60 秒内直接回复数字路由
+    numeric_relay_sec: float = 60.0
+    # 高危操作 4 位随机数字确认码有效期（秒）：一键清仓/解锁/晋升实盘/单币平仓
+    pin_ttl_sec: float = 30.0
+    # 55 分钟被动窗口配额保护：管理员最近一次有效 (last_msg_id,last_msg_ts,msg_seq)
+    # 55 分钟内优先走被动回复不扣月度主动配额；超出则模拟盘非紧急通知汇总至每日战报
+    passive_window_min: float = 55.0
+    # 跨进程心跳看门狗：轮询 8777/8787/8788 的间隔与断流阈值
+    watchdog_interval_sec: int = 60
+    watchdog_stale_sec: int = 120
+    watchdog_cooldown_sec: int = 900
+    # 富媒体上传开关（qqbot-media:// 图文合一；失败自动降级纯文本卡片）
+    rich_media: bool = True
+    # 底部持久化中文菜单（权限受限静默降级）
+    bot_menus: bool = True
 
     @property
     def secret(self) -> str:
