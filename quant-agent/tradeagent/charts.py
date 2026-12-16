@@ -17,10 +17,35 @@ def _mpl():
         import matplotlib  # noqa: PLC0415
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # noqa: PLC0415
+        _setup_cjk_font(matplotlib)
         return plt
     except Exception as exc:  # noqa: BLE001
         log.warning("matplotlib 不可用，净值图降级为文本：%s", exc)
         return None
+
+
+# 服务器常见中文字体（缺字体时 matplotlib 会把汉字画成方块）
+_CJK_CANDIDATES = (
+    "Noto Sans CJK SC", "Noto Sans SC", "Noto Sans CJK JP", "Noto Sans CJK TC",
+    "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Source Han Sans SC",
+    "Microsoft YaHei", "PingFang SC", "SimHei", "Arial Unicode MS",
+)
+
+
+def _setup_cjk_font(mpl) -> bool:
+    """探测可用中文字体并设为默认；找不到返回 False（调用方改用英文标签）。"""
+    try:
+        from matplotlib import font_manager  # noqa: PLC0415
+        available = {f.name for f in font_manager.fontManager.ttflist}
+    except Exception:  # noqa: BLE001
+        return False
+    for name in _CJK_CANDIDATES:
+        if name in available:
+            mpl.rcParams["font.sans-serif"] = [name] + list(
+                mpl.rcParams.get("font.sans-serif", []))
+            mpl.rcParams["axes.unicode_minus"] = False   # 负号不显示为方块
+            return True
+    return False
 
 
 def equity_chart_png(history: list, *, days: int = 7,

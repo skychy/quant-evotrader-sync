@@ -1,3 +1,5 @@
 ccxt>=4.4.0
 PyYAML>=6.0.1
 qq-botpy>=1.2.1,<2
+# /chart 指令的净值曲线与盈亏分布图（缺失时自动降级为纯文本）
+matplotlib>=3.7
