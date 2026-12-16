@@ -34,3 +34,5 @@ data/
 .vscode/
 Thumbs.db
 .DS_Store
+ssh_exec.py
+sync_code.py
