@@ -115,6 +115,9 @@ class RiskCfg:
     htf_ema_fast: int = 50
     htf_ema_slow: int = 200
     htf_adx_threshold: float = 20.0
+    # 单币种止损冷却期：某交易对刚触发止损平仓后，冷却期内拦截同币种同方向新开仓
+    # （防剧烈插针行情连续二次扫损）。0 = 关闭。
+    cooldown_minutes_after_sl: float = 45.0
 
     # 利润锁定：赚够目标利润就把本金划回现货/理财，只用盈利部分继续跑
     profit_lock_enabled: bool = False      # 默认关闭，避免影响现有用户

@@ -64,6 +64,8 @@ class TestDeployChampion(unittest.TestCase):
 
     def test_d2_deploy_writes_sim(self):
         eng = self._engine_with_champion()
+        eng._oos_guard = lambda gene: {"passed": True, "reason": "OOS 通过",
+                                       "payoff": 1.8, "expectancy": 0.6, "trades": 12}
         res = eng.deploy_champion()
         self.assertTrue(res["ok"])
         name = res["strategy"]["name"]
@@ -73,15 +75,30 @@ class TestDeployChampion(unittest.TestCase):
         self.assertEqual(item["entry_type"], "ema_cross")
         self.assertIn("explain", item)          # 自动中文解释
         self.assertAlmostEqual(item["metrics"]["win_rate"], 0.55)
+        self.assertIn("oos_payoff", item["metrics"])   # OOS 指标入库
+        self.assertEqual(item["metrics"]["oos_payoff"], 1.8)
         # 落盘在 sim 子目录
         sim_file = Path(self._tmp.name) / "sim" / "evotrader_strategies.json"
         self.assertTrue(sim_file.exists(), f"应写入 {sim_file}")
 
     def test_d3_never_writes_live(self):
         eng = self._engine_with_champion()
+        eng._oos_guard = lambda gene: {"passed": True, "reason": "OOS 通过",
+                                       "payoff": 1.8, "expectancy": 0.6, "trades": 12}
         eng.deploy_champion()
         live_file = Path(self._tmp.name) / "live" / "evotrader_strategies.json"
         self.assertFalse(live_file.exists(), "推送阶段绝不写实盘库")
+
+    def test_d4_oos_block_prevents_push(self):
+        """样本外盲测不通过 → 拒绝推送（防过拟合「背题」基因）。"""
+        eng = self._engine_with_champion()
+        eng._oos_guard = lambda gene: {"passed": False,
+                                       "reason": "OOS 盈亏比 1.2 < 1.5",
+                                       "payoff": 1.2, "expectancy": 0.1,
+                                       "trades": 12}
+        with self.assertRaises(ValueError) as ctx:
+            eng.deploy_champion()
+        self.assertIn("样本外盲测未通过", str(ctx.exception))
 
 
 if __name__ == "__main__":

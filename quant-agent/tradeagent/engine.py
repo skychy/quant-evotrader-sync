@@ -330,6 +330,10 @@ class Engine:
                                                "spread_guard_pct", 0.0015) or 0.0015)
         # 同币种反向冲突保护：{sym_key → 当前持有方向}，阻止对冲白交手续费
         self._dir_lock: dict[str, str] = {}
+        # 信号去向审计：最近 20 条（已成交/HTF过滤/点差保护/冷却拦截/反向冲突）
+        self._signal_audit: deque = deque(maxlen=20)
+        # 单币种止损冷却：{sym_key → 上次止损平仓时间戳}
+        self._sl_cooldown: dict[str, float] = {}
 
         # 进化交易员策略注册：必须在构建槽位之前（槽位可能引用 evo_* 策略）。
         # 从当前环境的策略库文件合并进化策略进 REGISTRY/BUILDERS。
@@ -3496,9 +3500,11 @@ class Engine:
                 with self._state_lock:
                     rec["stop"] = round(new_stop, 8)
                     self._save_state()
-                # 通知交易所补挂/改挂保护单
+                # 通知交易所补挂/改挂保护单（立即同步云端，断网重启硬止损仍有效）
+                rec_qty = abs(float(rec.get("qty") or 0))
                 try:
-                    self._ensure_protective_stops()
+                    self._replace_protective_stop(str(pos.symbol), side, rec_qty,
+                                                  new_stop, slot_id)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -4781,6 +4787,9 @@ class Engine:
                 self._save_state()
             # 策略失效熔断：记录本笔盈亏到连亏追踪器（纯内存 + 持久化）
             self._on_strategy_close(str(rec.get("strategy") or ""), pnl_net, slot_id)
+            # 止损冷却期：止损平仓后启动该币种冷却（防插针连续扫损）
+            if close_reason in ("stop",) or str(reason) == "stop":
+                self._mark_sl_cooldown(str(rec.get("symbol") or ""))
         except Exception as exc:  # noqa: BLE001 - 归档失败绝不能影响交易主流程
             self.alert("warn", f"[{slot_id}] 平仓归档失败（不影响交易）：{exc}")
             return None
@@ -4912,6 +4921,47 @@ class Engine:
         key = f"{slot.id}:{sym_key(sig.symbol)}:{sig.position_side}"
         last = float((self.state.get("last_signal") or {}).get(key) or 0)
         return (time.time() - last) >= cds
+
+    # ─────────────────────────── 止损冷却期 + 信号审计 ──────────────────
+    def _sl_cooldown_ok(self, slot: Slot, sig: Signal) -> tuple[bool, str]:
+        """止损后冷却期：该币种刚触发止损平仓，冷却期内拦截同方向新开仓。
+
+        返回 (是否放行, 原因)。
+        """
+        cd_min = float(getattr(self.cfg.risk, "cooldown_minutes_after_sl", 45.0) or 0.0)
+        if cd_min <= 0:
+            return True, ""
+        key = sym_key(sig.symbol)
+        last = float(self._sl_cooldown.get(key) or 0)
+        if last <= 0:
+            return True, ""
+        remain = cd_min * 60 - (time.time() - last)
+        if remain > 0:
+            return False, (f"止损冷却期：{key} 距上次止损 {remain/60:.1f} 分钟"
+                           f"（阈值 {cd_min:.0f} 分钟），拦截同方向开仓")
+        return True, ""
+
+    def _mark_sl_cooldown(self, symbol: str) -> None:
+        """记录一次止损平仓，启动冷却期。"""
+        key = sym_key(symbol)
+        self._sl_cooldown[key] = time.time()
+
+    def _audit_signal(self, slot: Slot, sig: Signal, outcome: str,
+                      reason: str = "") -> None:
+        """记录信号去向审计（最近 20 条，含拦截原因）。"""
+        self._signal_audit.append({
+            "at": time.time(),
+            "slot": slot.id,
+            "symbol": sig.symbol,
+            "side": sig.position_side,
+            "reason": sig.reason,
+            "outcome": outcome,     # filled / htf_blocked / spread_blocked / cooldown_blocked / opposite_blocked
+            "detail": reason,
+        })
+
+    def signal_audit(self, limit: int = 20) -> list[dict]:
+        """返回最近 N 条信号审计记录（/api/status 暴露用）。"""
+        return list(self._signal_audit)[-limit:]
 
     def _mark_signal(self, slot: Slot, sig: Signal) -> None:
         with self._state_lock:
@@ -5503,16 +5553,25 @@ class Engine:
             allowed, block_reason = self.check_exec_guards(slot, signals)
             if not allowed:
                 self.alert("info", f"[{slot.id}] 执行保护拦截：{block_reason}")
+                self._audit_signal(slot, signals[0], "guards_blocked", block_reason)
                 continue
             # 大周期顺势过滤：多头趋势拦逆势空、空头趋势拦逆势多
             sig_side = str(getattr(signals[0], "position_side", "") or "").lower()
             htf_ok, htf_why = self._htf_allows(slot, sig_side)
             if not htf_ok:
                 self.alert("info", f"[{slot.id}] 大周期过滤拦截：{htf_why}")
+                self._audit_signal(slot, signals[0], "htf_blocked", htf_why)
+                continue
+            # 止损后冷却期：该币种刚被扫损，冷却期内不追同方向开仓
+            sl_ok, sl_why = self._sl_cooldown_ok(slot, signals[0])
+            if not sl_ok:
+                self.alert("warn", f"[{slot.id}] 止损冷却期拦截：{sl_why}")
+                self._audit_signal(slot, signals[0], "sl_cooldown_blocked", sl_why)
                 continue
             for sig in signals:
                 slot.last_reason = sig.reason
                 self._execute_entry(slot, sig, equity, positions)
+                self._audit_signal(slot, sig, "filled", sig.reason)
                 # 一次 tick 内一个槽位只处理一个信号，避免同一根 K 线连环加仓
                 break
 
@@ -6312,4 +6371,6 @@ class Engine:
                 "max_daily_drawdown": self.cfg.risk.max_daily_drawdown,
                 "max_open_positions": self.cfg.risk.max_open_positions,
             },
+            # 信号去向审计：最近 20 条（已成交 / HTF 过滤 / 点差保护 / 冷却拦截）
+            "signal_audit": self.signal_audit(20),
         }

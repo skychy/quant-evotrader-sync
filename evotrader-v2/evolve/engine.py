@@ -1821,6 +1821,14 @@ class EvolutionEngine:
             entry = gene.get("entry") or {}
             exit_cfg = gene.get("exit") or {}
             sizing = gene.get("sizing") or {}
+
+            # ── 样本外盲测准入（OOS Guard）：防过拟合「背题」基因 ──
+            oos = self._oos_guard(gene)
+            if not oos["passed"]:
+                raise ValueError(
+                    f"样本外盲测未通过，禁止推送（{oos['reason']}）。"
+                    f"该基因是过拟合候选，继续进化筛选。"
+                )
             # 构造进化策略条目（与 quant-agent evo_registry 格式对齐）
             import time as _t  # noqa: PLC0415
             item = {
@@ -1843,12 +1851,65 @@ class EvolutionEngine:
                     "trades": int(metrics.get("trades", 0) or 0),
                     "fitness": float(top.get("fitness", 0) or 0),
                     "valid_fitness": float((valid or {}).get("fitness", 0) or 0),
+                    "oos_payoff": oos.get("payoff"),
+                    "oos_expectancy": oos.get("expectancy"),
                 },
                 "generation": int(self.generation or 1),
                 "bars": int(entry.get("params", {}).get("slow", 65) or 65) + 5,
             }
             result = self._deploy_quant_agent(item)
             return {"ok": True, "strategy": result}
+
+    def _oos_guard(self, gene: dict) -> dict:
+        """Walk-Forward 样本外盲测：前 75% 训练 + 后 25% OOS。
+
+        候选必须在 OOS 同时满足「平均盈亏比 >= 1.5」且「单笔期望 > 0」才准入。
+        返回 {"passed": bool, "reason": str, "payoff": float, "expectancy": float,
+              "trades": int}。
+        """
+        try:
+            self.ensure_data()
+            oos_min_payoff = float(getattr(self.cfg.evolution, "oos_min_payoff", 1.5))
+            bt_cfg = self._bt_cfg()
+            # 汇总所有训练段（多标的取并集切分）
+            all_bars: list[dict] = []
+            for seg in self._segments_train:
+                all_bars.extend(seg)
+            if len(all_bars) < 90:
+                return {"passed": False, "reason": "样本过短，无法盲测",
+                        "payoff": None, "expectancy": None, "trades": 0}
+            train, oos = M.split_train_valid(all_bars, frac=0.75)
+            r_train = BT.summarize([BT.run_segment(gene, train, bt_cfg)]) if train else {}
+            r_oos = BT.summarize([BT.run_segment(gene, oos, bt_cfg)]) if oos else {}
+            avg_win = float(r_oos.get("avg_win") or 0)
+            avg_loss = float(r_oos.get("avg_loss") or 0)
+            wr = float(r_oos.get("win_rate_pct") or 0) / 100.0
+            trades = int(r_oos.get("trades") or 0)
+            payoff = abs(avg_win / avg_loss) if avg_loss < 0 else (
+                float("inf") if avg_win > 0 else 0.0)
+            expectancy = wr * avg_win + (1 - wr) * avg_loss
+            if trades < int(getattr(self.cfg.evolution, "min_trades", 6) or 6):
+                return {"passed": False,
+                        "reason": f"OOS 交易 {trades} 笔不足（<{getattr(self.cfg.evolution,'min_trades',6)}）",
+                        "payoff": round(payoff, 3), "expectancy": round(expectancy, 3),
+                        "trades": trades}
+            if payoff < oos_min_payoff:
+                return {"passed": False,
+                        "reason": f"OOS 盈亏比 {payoff:.2f} < {oos_min_payoff:.2f}",
+                        "payoff": round(payoff, 3), "expectancy": round(expectancy, 3),
+                        "trades": trades}
+            if expectancy <= 0:
+                return {"passed": False,
+                        "reason": f"OOS 单笔期望 {expectancy:.3f} <= 0",
+                        "payoff": round(payoff, 3), "expectancy": round(expectancy, 3),
+                        "trades": trades}
+            return {"passed": True, "reason": f"OOS 盲测通过（盈亏比 {payoff:.2f}，期望 {expectancy:.3f}，{trades} 笔）",
+                    "payoff": round(payoff, 3), "expectancy": round(expectancy, 3),
+                    "trades": trades}
+        except Exception as exc:  # noqa: BLE001 - OOS 失败应拦截而非放行
+            log.warning("OOS 盲测异常，按不通过处理：%s", exc)
+            return {"passed": False, "reason": f"OOS 盲测异常：{exc}",
+                    "payoff": None, "expectancy": None, "trades": 0}
 
     def _deploy_quant_agent(self, item: dict) -> dict:
         """调用 quant-agent 的推送接口写 sim 库。失败回退直接写文件。"""
