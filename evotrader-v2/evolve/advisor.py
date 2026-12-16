@@ -131,6 +131,10 @@ class StrategyAdvisor:
             self.last_error = str(exc)[:300]
             log.warning("LLM 建议失败（回退随机算子）：%s", self.last_error)
             return []
+        # LLMRouter 主备全失败返回 None → 走指标驱动定向变异器（不进 LLM 分支）
+        if data is None:
+            self.last_error = "主备大模型均不可用（rule_fallback），走规则定向变异"
+            return []
         out: list[dict] = []
         for raw in _collect_genes(data)[:n]:
             try:

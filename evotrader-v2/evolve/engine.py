@@ -22,9 +22,11 @@ from pathlib import Path
 from . import backtest as BT
 from . import broker as BR
 from . import config as C
+from . import explainer as EXPL
 from . import gene as G
 from . import insights as I
 from . import market as M
+from . import mutator as MUT
 from . import operators as OP
 from . import profile_sync
 from . import store
@@ -292,6 +294,39 @@ class EvolutionEngine:
         if attempts:
             return "/".join(str(x) for x in attempts) + "(失败)"
         return "none"
+
+    # ---------- 指标驱动定向变异（LLM 不可用时自动启用） ----------
+    def _metric_guided_enabled(self) -> bool:
+        """LLM 完全不可用（未启用 / advisor None / rule_fallback）时启用。"""
+        if self._advisor is None or not self.cfg.llm.enabled:
+            return True
+        mode = str(getattr(self._llm_client, "ai_mode", "") or "")
+        return mode == "rule_fallback"
+
+    def _metric_guided_breed(self, scored: list[dict], size: int) -> list[dict]:
+        """按上一代回测短板定向变异，产出候选（确定性，不阻塞）。"""
+        out: list[dict] = []
+        if not scored:
+            return out
+        # 用前 3 名（指标最全）做定向变异
+        for i, item in enumerate(scored[:3]):
+            gene = item.get("gene")
+            metrics = item.get("metrics") or {}
+            if not gene:
+                continue
+            try:
+                cand = MUT.mutate_guided(gene, metrics, seed=self.generation * 10 + i)
+            except Exception as exc:  # noqa: BLE001 - 定向变异失败不阻塞
+                log.warning("指标定向变异失败（回退随机）：%s", exc)
+                continue
+            if cand and G.fingerprint(cand) != G.fingerprint(gene):
+                out.append(cand)
+        self._emit(
+            "llm", generation=self.generation + 1,
+            provider="rule_fallback", ok=True, candidates=len(out),
+            error="指标驱动定向变异（LLM 不可用，本地规则兜底）",
+        )
+        return out
 
     # ---------- 事件（页面实时进度；不落盘、不含密钥/prompt） ----------
     def _emit(self, kind: str, **fields) -> dict:
@@ -662,6 +697,11 @@ class EvolutionEngine:
                         ok=True, candidates=len(llm_candidates),
                         error=(self._advisor.last_error if self._advisor else "")[:200],
                     )
+
+        # LLM 不可用（rule_fallback / 未启用 / advisor None）时启用
+        # 指标驱动定向变异器：按上一代回测短板定向调节，而非纯随机盲猜。
+        if not llm_candidates and self._metric_guided_enabled():
+            llm_candidates = self._metric_guided_breed(scored, size)
 
         # LLM 调用后检查停止：不再做随机变异/交叉，直接结束本轮。
         if self._stop.is_set():
@@ -1629,6 +1669,9 @@ class EvolutionEngine:
             "has_key": bool(key),
             "key_mask": self._mask_key(key),
             "ready": bool(self._llm_client is not None),
+            # 当前运行模式：online / local_ollama / rule_fallback
+            "ai_mode": str(getattr(self._llm_client, "ai_mode", "")
+                           or ("online" if self._llm_client else "rule_fallback")),
             "last_error": self._advisor.last_error if self._advisor else "",
             "latest_provider": self._latest_provider(),
             "providers": providers,
@@ -1974,6 +2017,8 @@ class EvolutionEngine:
                     "fitness": hit["fitness"] if hit else None,
                     "metrics": hit["metrics"] if hit else None,
                     "valid": hit.get("valid") if hit else None,
+                    # 离线中文原理：LLM 未生成时用纯本地规则翻译器（零依赖）
+                    "explain_offline": EXPL.explain_gene_offline(gene),
                 })
             return {"ok": True, "population": items}
 

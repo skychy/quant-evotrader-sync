@@ -217,9 +217,12 @@ class LLMClient:
 class LLMRouter:
     """多 provider 路由：按顺序尝试，第一个成功即返回。
 
-    primary 连接失败/超时/5xx/空响应/JSON 解析失败时自动切 fallback；
-    全部失败抛 LLMError，由 advisor 回退到纯随机变异，不阻塞进化闭环。
-    只记录 provider 名称与错误摘要，不接触、不记录任何密钥。
+    主备模型链：在线主模型 → 本地 Ollama 备用端点 → 双双不可用返回 None。
+    三级兜底（0 毫秒返回，绝不阻塞进化主循环）：
+      online       在线主模型成功
+      local_ollama 在线失败，本地 Ollama 备用成功
+      rule_fallback 全部失败/熔断冷却，调用方走纯本地规则
+    ai_mode 状态供 /api/status 与 QQ 机器人展示。
     """
 
     def __init__(self, providers: list[tuple[str, LLMClient]]):
@@ -230,11 +233,17 @@ class LLMRouter:
         self.last_provider = ""
         self.last_errors: dict[str, str] = {}
         self.last_attempts: list[str] = []
+        self.ai_mode = "rule_fallback"   # online / local_ollama / rule_fallback
 
     def _call(self, method: str, *args, **kwargs):
+        """按序尝试；全部失败返回 None（调用方走纯本地规则兜底）。
+
+        返回 None 而非抛错，让 advisor 拿到 None 时用指标驱动定向变异器，
+        绝不阻塞进化主循环。ai_mode 记录当前生效链路。
+        """
         self.last_attempts = []
         failures: list[str] = []
-        for name, client in self.providers:
+        for i, (name, client) in enumerate(self.providers):
             self.last_attempts.append(name)
             try:
                 out = getattr(client, method)(*args, **kwargs)
@@ -245,14 +254,20 @@ class LLMRouter:
                             name, str(exc)[:200])
                 continue
             self.last_provider = name
+            # 主备链：第 0 个 = 在线主模型，第 1 个 = 本地 Ollama 备用
+            self.ai_mode = "online" if i == 0 else "local_ollama"
             return out
+        # 全部失败：0 毫秒返回 None，进入 rule_fallback（纯本地规则兜底）
         self.last_provider = ""
-        raise LLMError("所有 LLM provider 均失败：" + "；".join(failures))
+        self.ai_mode = "rule_fallback"
+        log.warning("LLM 主备均不可用，进入 rule_fallback（%s）",
+                    "；".join(failures) or "未配置")
+        return None
 
-    def chat(self, *args, **kwargs) -> str:
+    def chat(self, *args, **kwargs):
         return self._call("chat", *args, **kwargs)
 
-    def chat_json(self, *args, **kwargs) -> dict | list:
+    def chat_json(self, *args, **kwargs):
         return self._call("chat_json", *args, **kwargs)
 
     def test_connection(self) -> dict:
@@ -270,8 +285,16 @@ class LLMRouter:
             res.setdefault("latency_ms", int((time.time() - t) * 1000))
             items.append(res)
         ok = any(bool(x.get("ok")) for x in items)
+        # 依据首个可用 provider 推断 ai_mode
+        first_ok = next((x["name"] for x in items if x.get("ok")), "")
+        if first_ok:
+            idx = next((i for i, (n, _) in enumerate(self.providers)
+                        if n == first_ok), 0)
+            self.ai_mode = "online" if idx == 0 else "local_ollama"
+        else:
+            self.ai_mode = "rule_fallback"
         out = {"ok": ok, "latency_ms": int((time.time() - t0) * 1000),
-               "providers": items}
+               "providers": items, "ai_mode": self.ai_mode}
         reply = next((x.get("reply") for x in items
                       if x.get("ok") and x.get("reply")), "")
         if reply:
