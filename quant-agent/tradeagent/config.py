@@ -350,12 +350,23 @@ class QQCfg:
     app_secret: str = ""
     app_secret_env: str = "QQ_APP_SECRET"
     admin_openids: str = ""
+    # 白名单：未配置时自动记录首个私聊用户 OpenID 便于绑定
+    owner_openids: str = ""
     push_targets: str = ""          # user:OPENID,group:OPENID
     push_alerts: bool = True
     push_gate_news: bool = True
     news_interval_sec: int = 300
     agent_url: str = "http://127.0.0.1:8787"
     token_env: str = "AGENT_API_TOKEN"
+    # 互动按钮卡片（Keyboard / INTERACTION_CREATE）
+    enable_buttons: bool = True
+    button_template_id: str = ""     # 可选：QQ 开放平台的卡片模板 ID；空则降级纯文本
+    # 分级通知路由（防模拟盘刷屏）：
+    # 实盘全量推送；模拟盘默认只推 protection 告警与每日 digest 战报
+    notify_live: str = "all"          # all | protection,digest | none
+    notify_sim: str = "protection,digest"
+    # 高危动作二次确认有效期（秒）
+    confirm_ttl_sec: float = 15.0
 
     @property
     def secret(self) -> str:

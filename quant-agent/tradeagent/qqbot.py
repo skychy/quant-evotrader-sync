@@ -168,6 +168,32 @@ class QQClient:
             "media": {"file_info": file_info},
         }, timeout=self.timeout)
 
+    # -------------------------------------------------------------- 互动卡片
+    def send_card(self, target_type: str, openid: str, ark: dict) -> dict:
+        """发送官方互动卡片（msg_type=2, ark 含 keyboard 按钮）。
+
+        ark 是 QQ 开放平台的 Markdown 卡片结构：
+          {"template": <模板ID>, "content": {"text":..., "keyboard":[...]}}
+        未配置模板 ID 时由调用方降级为纯文本（见 cards.build_card）。
+        """
+        kind = str(target_type or "user").lower()
+        if kind not in ("user", "group"):
+            raise ValueError("推送目标类型必须是 user 或 group")
+        if not openid:
+            raise ValueError("推送目标 OpenID 为空")
+        esc = urllib.parse.quote(openid, safe="")
+        path = (f"/v2/users/{esc}/messages" if kind == "user"
+                else f"/v2/groups/{esc}/messages")
+        return self._authorized(path, {"msg_type": 2, "ark": ark},
+                                timeout=self.timeout)
+
+    def callback(self, event_id: str) -> dict:
+        """回调确认：INTERACTION_CREATE 处理后必须回执，否则 QQ 重推 3 次。"""
+        if not event_id:
+            raise ValueError("缺少 event_id")
+        return self._authorized("/v2/events/callback",
+                                {"event_id": event_id}, timeout=self.timeout)
+
 
 def parse_targets(raw: str) -> list[dict[str, str]]:
     """解析 user:OPENID,group:OPENID；去重且保持顺序。"""
@@ -193,6 +219,25 @@ def parse_openids(raw: str) -> list[str]:
     return [x.strip() for x in str(raw or "").replace("\n", ",").split(",") if x.strip()]
 
 
+# 通知类别
+NOTIFY_CATEGORIES = ("entry", "milestone", "exit", "protection", "evolve", "digest")
+
+
+def notify_allowed(env: str, category: str, *, live_rule: str = "all",
+                   sim_rule: str = "protection,digest") -> bool:
+    """分级通知路由：实盘全量推送，模拟盘只推 protection 告警与每日 digest。
+
+    规则串为逗号分隔的类别名或 "all"/"none"。
+    """
+    cat = str(category or "").lower()
+    rule = str(live_rule if env == "live" else sim_rule).strip().lower()
+    if rule in ("all", "*"):
+        return True
+    if rule in ("none", ""):
+        return False
+    return cat in {x.strip() for x in rule.split(",") if x.strip()}
+
+
 @dataclass
 class CommandProcessor:
     """把 QQ 文本映射到 Agent HTTP API；所有控制类指令先本地确认。"""
@@ -200,12 +245,28 @@ class CommandProcessor:
     agent_url: str
     token: str = ""
     admin_openids: list[str] = field(default_factory=list)
+    owner_openids: list[str] = field(default_factory=list)
     timeout: float = 12
     _pending: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.agent_url = self.agent_url.rstrip("/")
         self.admin_openids = parse_openids(",".join(self.admin_openids))
+        self.owner_openids = parse_openids(",".join(self.owner_openids))
+
+    def _is_admin(self, openid: str) -> bool:
+        """白名单鉴权：admin_openids ∪ owner_openids 才可执行控制指令。"""
+        return openid in self.admin_openids or openid in self.owner_openids
+
+    def bind_owner(self, openid: str) -> str:
+        """未配置白名单时，自动记录首个私聊用户 OpenID（便于绑定）。"""
+        if not openid:
+            return ""
+        if not self.admin_openids and not self.owner_openids:
+            self.owner_openids = [openid]
+            return (f"已绑定你为本机控制主人：\n{openid}\n"
+                    "（请把该 OpenID 填入配置 owner_openids 以便重启后保持）")
+        return ""
 
     def _headers(self) -> dict:
         return {"X-Agent-Token": self.token} if self.token else {}
@@ -250,6 +311,36 @@ class CommandProcessor:
         except Exception as exc:  # noqa: BLE001
             return f"执行失败：{exc}"
 
+    # ---------------------------------------------------- 按钮回调二次确认
+    def begin_confirm(self, action: str, payload: dict) -> str:
+        """卡片点击高危动作 → 登记一个 15 秒待确认项（供确认按钮回调）。"""
+        now = time.time()
+        for key in [k for k, v in self._pending.items() if v["expire"] < now]:
+            self._pending.pop(key, None)
+        self._pending[action] = {**payload, "action": action,
+                                 "expire": now + float(payload.get("ttl", 15.0))}
+        label = payload.get("label") or action
+        return f"⚠️ 即将执行「{label}」，请在 15 秒内点【确认执行】。"
+
+    def execute_pending(self, action: str, openid: str) -> str:
+        """确认按钮回调 → 执行待确认动作。"""
+        item = self._pending.pop(action, None)
+        if not item or item.get("expire", 0) < time.time():
+            return "确认已过期，请重新点击对应按钮。"
+        if item.get("openid") and item["openid"] != openid:
+            return "确认人与发起人不一致，已拒绝。"
+        cmd = {"panic": "close_all", "unlock": "reset_breaker"}.get(action, action)
+        try:
+            first = self.post("/api/command", {"cmd": cmd, "payload": {}})
+            server_code = first.get("code")
+            if server_code:
+                done = self.post("/api/command", {"cmd": cmd, "code": server_code,
+                                                   "payload": {}})
+                return self._format_result(done)
+            return self._format_result(first)
+        except Exception as exc:  # noqa: BLE001
+            return f"执行失败：{exc}"
+
     @staticmethod
     def _format_result(data: dict) -> str:
         if data.get("need_confirm"):
@@ -263,6 +354,137 @@ class CommandProcessor:
 
     def _slots(self) -> list[dict]:
         return list(self.get("/api/slots").get("slots") or [])
+
+    # ------------------------------------------------------------ 新指令实现
+    def _env_tag(self, data: dict) -> str:
+        return "🟢【实盘】" if data.get("data_source") == "live" else "🔵【模拟】"
+
+    def _cmd_status(self) -> str:
+        s = self.get("/api/state")
+        tag = self._env_tag(s)
+        lad = self.get("/api/ladder")
+        lg = (lad.get("ladder") or {})
+        slots = s.get("slots") or []
+        running = sum(1 for x in slots if x.get("enabled"))
+        lines = [f"{tag} 权益 {s.get('equity')} USDT · 日初 {s.get('day_start_equity')}",
+                 f"槽位 {running}/{len(slots)} 运行 · "
+                 f"{'DRY-RUN' if s.get('dry_run') else '实盘'} · "
+                 f"{'熔断' if (s.get('breaker') or {}).get('tripped') else '链路正常'}"]
+        if lg.get("enabled"):
+            lines.append(f"棘轮：第 {lg.get('rounds')} 轮 · 上限 {lg.get('cap_usdt')} USDT")
+        else:
+            lines.append(f"棘轮：未启用 · 硬风控 {s.get('limits', {}).get('risk_per_trade')}")
+        # 最新多空信号
+        try:
+            strat = self.get("/api/strategies")
+            sigs = [(i.get("title") or i.get("name"), (i.get("signal") or {}).get("badge"))
+                    for i in (strat.get("items") or []) if (i.get("signal") or {}).get("badge")]
+            if sigs:
+                lines.append("最新信号：" + " · ".join(f"{t}={b}" for t, b in sigs[:5]))
+        except Exception:  # noqa: BLE001
+            pass
+        return "\n".join(lines)
+
+    def _cmd_pos(self) -> str:
+        s = self.get("/api/state")
+        tag = self._env_tag(s)
+        pos = s.get("positions") or []
+        if not pos:
+            return f"{tag} 当前无持仓"
+        lines = [f"{tag} 当前持仓 {len(pos)} 个"]
+        for p in pos:
+            side = str(p.get("position_side") or "").upper()
+            entry = float(p.get("entry") or 0)
+            mark = float(p.get("mark") or entry)
+            qty = abs(float(p.get("qty") or 0))
+            upnl = float(p.get("unrealized") or 0)
+            stop = p.get("stop")
+            r = ""
+            if stop and entry:
+                risk = abs(entry - float(stop))
+                if risk > 0:
+                    rr = (mark - entry) / risk * (1 if side == "LONG" else -1)
+                    r = f" ({rr:+.2f}R)"
+            lines.append(f"{side} {p.get('symbol')} 均价 {entry:.4f} 浮盈 "
+                         f"{upnl:+.2f}U{r} 止损 {stop or '-'}")
+        return "\n".join(lines)
+
+    def _cmd_pnl(self) -> str:
+        data = self.get("/api/trades?limit=500")
+        st = data.get("stats") or {}
+        trades = data.get("trades") or []
+        wins = sum(1 for t in trades if float(t.get("pnl_net") or t.get("net") or 0) > 0)
+        n = len(trades)
+        wr = (wins / n * 100) if n else 0
+        gw = sum(float(t.get("pnl_net") or 0) for t in trades
+                 if float(t.get("pnl_net") or 0) > 0)
+        gl = -sum(float(t.get("pnl_net") or 0) for t in trades
+                  if float(t.get("pnl_net") or 0) < 0)
+        payoff = (gw / wins) / ((gl / (n - wins)) if (n - wins) else 1) if wins and n > wins else 0
+        return (f"战绩：{n} 笔 · 胜率 {wr:.0f}% · 盈亏比 {payoff:.2f}\n"
+                f"累计净盈亏 {st.get('net', 0)} USDT · 已划转保本 "
+                f"{st.get('principal_moved', 0)} USDT")
+
+    def _cmd_trades(self, n: int) -> str:
+        data = self.get(f"/api/trades?limit={n}")
+        trades = (data.get("trades") or [])[-n:]
+        if not trades:
+            return "暂无平仓记录"
+        lines = [f"最近 {len(trades)} 笔成交："]
+        for t in trades:
+            kind = t.get("exit_kind") or t.get("reason") or "-"
+            rm = t.get("r_multiple")
+            rm_txt = f" {float(rm):+.2f}R" if isinstance(rm, (int, float)) else ""
+            lines.append(f"{t.get('symbol')} {t.get('side')} "
+                         f"{float(t.get('pnl_net') or 0):+.2f}U{rm_txt} · {kind}")
+        return "\n".join(lines)
+
+    def _cmd_chart(self) -> str:
+        """净值图：返回占位文本，实际 PNG 由上层 chart_png() 取回并发送。"""
+        return "__CHART__"
+
+    def chart_png(self, *, days: int = 7) -> bytes | None:
+        """取最近 N 天权益曲线 PNG（拿不到返回 None，上层降级为文本）。"""
+        try:
+            return self.get_bytes(f"/api/chart/equity?days={days}")
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _cmd_logs(self, n: int) -> str:
+        data = self.get(f"/api/logs?limit={n}")
+        rows = data.get("lines") or []
+        return "\n".join(rows[-n:]) if rows else "暂无 WARNING/ERROR 日志"
+
+    def _cmd_evo(self) -> str:
+        data = self.get("/api/strategies")
+        items = [i for i in (data.get("items") or [])
+                 if i.get("source") == "evotrader"]
+        if not items:
+            return "策略库暂无进化策略。"
+        lines = [f"进化策略 {len(items)} 条："]
+        for i in items:
+            m = i.get("metrics") or {}
+            lines.append(f"{i.get('name')} 胜率 {float(m.get('win_rate') or 0)*100:.0f}% "
+                         f"Sharpe {float(m.get('sharpe') or 0):.2f}")
+        return "\n".join(lines)
+
+    def _cmd_close(self, token: str) -> str:
+        slots = self._slots()
+        sid = self._slot(token, slots)
+        return self._format_result(self.post("/api/command",
+                                             {"cmd": "close_slot", "payload": {"slot": sid}}))
+
+    def _cmd_lock(self, token: str, mins: float) -> str:
+        slots = self._slots()
+        sid = self._slot(token, slots)
+        return self._format_result(self.post("/api/command",
+                                             {"cmd": "lock_symbol",
+                                              "payload": {"slot": sid, "minutes": mins}}))
+
+    def get_bytes(self, path: str) -> bytes:
+        req = urllib.request.Request(self.agent_url + path, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return resp.read()
 
     def _slot(self, token: str, slots: list[dict]) -> str:
         if token and token not in ("全部", "all"):
@@ -278,14 +500,26 @@ class CommandProcessor:
     @staticmethod
     def help() -> str:
         return (
-            "TradeQuant QQ 指令：\n"
-            "状态 / 持仓 / 余额\n策略\n新闻\n预算 [金额USDT]\n盈利倍数 [数字]\n"
-            "战绩 [按策略分组]\n每日 [N天]\n"
-            "改 <槽位> fast=20 slow=60\n切换 <槽位> <策略名>\n"
-            "启用 <槽位|全部>\n停用 <槽位|全部>\n"
-            "平仓 <槽位|全部>\n开仓 <槽位> <long|short> [风险金额USDT]\n"
-            "我的ID / 群ID（获取填表用的 OpenID）\n"
-            "控制类指令需要回复确认码。"
+            "TradeQuant QQ 指令（/命令 或中文短语均可）：\n"
+            "【查看】\n"
+            "/status 状态 — 权益·棘轮轮次·槽位·最新信号\n"
+            "/pos 持仓 — 币种/方向/均价/浮盈/R倍数/止损位\n"
+            "/pnl 战绩 — 胜率·盈亏比·划转保本\n"
+            "/trades [N] 明细 — 最近 N 笔（默认5）退出原因与R\n"
+            "/chart 净值图 — 7日权益曲线图片\n"
+            "/logs [N] 日志 — 最近N行告警（默认15）\n"
+            "/evo 进化 — 策略库进化策略\n"
+            "【操作】需白名单\n"
+            "/close <币种> 平仓 — 单币市价平仓\n"
+            "/lock <币种> <分钟> 锁定 — 临时禁止该币开仓\n"
+            "/pause 暂停 · /resume 恢复\n"
+            "/unlock CONFIRM 解锁 · /panic CONFIRM 一键清仓\n"
+            "【其他】\n"
+            "策略 / 新闻 / 预算 [金额] / 盈利倍数 [数字]\n"
+            "改 <槽位> fast=20 slow=60 · 切换 <槽位> <策略>\n"
+            "启用/停用/平仓 <槽位|全部> · 开仓 <槽位> <long|short> [风险]\n"
+            "我的ID / 群ID（获取 OpenID）\n"
+            "控制类指令需要回复确认码或点按钮二次确认。"
         )
 
     def handle(self, text: str, openid: str) -> str:
@@ -295,10 +529,82 @@ class CommandProcessor:
         confirmed = self._confirmed(text)
         if confirmed is not None:
             return confirmed
-        admin = openid in self.admin_openids
+        admin = self._is_admin(openid)
         try:
             if text in ("帮助", "help", "/help", "？", "?"):
                 return self.help()
+            # ── 新指令集（兼容 /命令 与中文短语）──
+            low = text.lower()
+            if low in ("/status", "状态"):
+                return self._cmd_status()
+            if low in ("/pos", "持仓"):
+                return self._cmd_pos()
+            if low in ("/pnl", "战绩"):
+                return self._cmd_pnl()
+            if low.startswith(("/trades", "明细")):
+                parts = text.split()
+                n = 5
+                if len(parts) > 1:
+                    try:
+                        n = max(1, min(50, int(parts[1])))
+                    except ValueError:
+                        pass
+                return self._cmd_trades(n)
+            if low in ("/chart", "净值图"):
+                return self._cmd_chart()
+            if low.startswith(("/logs", "日志")):
+                parts = text.split()
+                n = 15
+                if len(parts) > 1:
+                    try:
+                        n = max(1, min(100, int(parts[1])))
+                    except ValueError:
+                        pass
+                return self._cmd_logs(n)
+            if low in ("/evo", "进化"):
+                return self._cmd_evo()
+            if low.startswith(("/close", "平仓")):
+                if not admin:
+                    return "只有白名单管理员可以平仓。"
+                parts = text.split()
+                if len(parts) < 2:
+                    return "用法：/close BTC（平掉该币种持仓）"
+                return self._cmd_close(parts[1])
+            if low.startswith(("/lock", "锁定")):
+                if not admin:
+                    return "只有白名单管理员可以锁定币种。"
+                parts = text.split()
+                if len(parts) < 3:
+                    return "用法：/lock BTC 30（锁定该币种开仓 N 分钟）"
+                try:
+                    mins = float(parts[2])
+                except ValueError:
+                    return "分钟数必须是数字，例如：/lock BTC 30"
+                return self._cmd_lock(parts[1], mins)
+            if low in ("/pause", "暂停"):
+                if not admin:
+                    return "只有白名单管理员可以暂停开仓。"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "disable_strategy", "payload": {}}))
+            if low in ("/resume", "恢复"):
+                if not admin:
+                    return "只有白名单管理员可以恢复开仓。"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "enable_strategy", "payload": {}}))
+            if low.startswith(("/unlock", "解锁")):
+                if not admin:
+                    return "只有白名单管理员可以解锁。"
+                if not re.search(r"确认|confirm", text, re.I):
+                    return "高危动作，请回复：/unlock CONFIRM"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "reset_breaker", "payload": {}}))
+            if low.startswith(("/panic", "一键清仓")):
+                if not admin:
+                    return "只有白名单管理员可以一键清仓。"
+                if not re.search(r"确认|confirm", text, re.I):
+                    return "高危动作，请回复：/panic CONFIRM"
+                return self._format_result(self.post("/api/command",
+                                                     {"cmd": "close_all", "payload": {}}))
             if text in ("我的ID", "我的id", "/myid", "myid"):
                 return (f"你的用户 OpenID：\n{openid}\n\n"
                         "单聊推送目标填写：user:" + openid)

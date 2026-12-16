@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import load
-from .qqbot import CommandProcessor, QQClient, parse_targets
+from .qqbot import CommandProcessor, QQClient, parse_targets, parse_openids
 from .run import load_dotenv
 
 log = logging.getLogger("tradeagent.qq")
@@ -49,7 +49,13 @@ class TradeQQBot:
         self.client = self._make_client(botpy.Client, intents)
         self.processor = CommandProcessor(
             agent_url=q.agent_url, token=q.token,
-            admin_openids=q.admin_openids.split(",") if isinstance(q.admin_openids, str) else q.admin_openids,
+            admin_openids=parse_openids(q.admin_openids),
+            owner_openids=parse_openids(getattr(q, "owner_openids", "")),
+        )
+        from .qq_cards import InteractionRouter  # noqa: PLC0415
+        self.router = InteractionRouter(
+            self.processor,
+            ttl_sec=float(getattr(q, "confirm_ttl_sec", 15.0) or 15.0),
         )
         self.sender = QQClient(q.app_id, q.secret)
         self.targets = parse_targets(q.push_targets)
@@ -86,9 +92,46 @@ class TradeQQBot:
                            or getattr(message.author, "id", "")) or "")
                 text = str(getattr(message, "content", "") or "").strip()
                 owner._remember_id("user", oid)
+                # 未配置白名单时自动绑定首个私聊用户
+                bind = owner.processor.bind_owner(oid)
+                if bind:
+                    await message.reply(content=bind)
                 log.info("收到 QQ 单聊：user_openid=%s content=%r", oid, text[:80])
                 reply = await asyncio.to_thread(owner.processor.handle, text, oid)
+                if reply == "__CHART__":
+                    await owner._reply_chart("user", oid, message)
+                    return
                 await message.reply(content=reply[:1800])
+
+            async def on_interaction_create(self, interaction: Any) -> None:
+                """互动按钮点击回调：路由动作 → 回执 → 回复结果。"""
+                iid = str(getattr(interaction, "id", "") or "")
+                oid = str(getattr(interaction, "user_openid", "")
+                          or getattr(getattr(interaction, "user", None), "id", "") or "")
+                data = getattr(interaction, "data", None)
+                resolved = getattr(data, "resolved", None) or data
+                action = str(getattr(resolved, "button_id", "")
+                             or getattr(resolved, "action", "") or "")
+                key = str(getattr(resolved, "button_data", "")
+                          or getattr(resolved, "key", "") or "")
+                # 兼容 "action:key" 打包形式
+                if ":" in action and not key:
+                    action, key = action.split(":", 1)
+                log.info("QQ 按钮回调：event=%s openid=%s action=%s key=%s",
+                         iid, oid, action, key)
+                try:
+                    await asyncio.to_thread(owner.sender.callback, iid)
+                except Exception as exc:  # noqa: BLE001 - 回执失败不影响业务
+                    log.warning("按钮回执失败：%s", exc)
+                if not owner.processor._is_admin(oid):
+                    await interaction.reply(content="无权限：仅白名单可操作")
+                    return
+                reply = await asyncio.to_thread(owner.router.route, action, key, oid)
+                if reply == "__CHART__":
+                    await owner._reply_chart("user", oid, interaction)
+                    return
+                if reply:
+                    await interaction.reply(content=reply[:1800])
 
             async def on_group_at_message_create(self, message: Any) -> None:
                 oid = str((getattr(message.author, "member_openid", None)
@@ -106,6 +149,26 @@ class TradeQQBot:
                 await message.reply(content=reply[:1800])
 
         return OfficialClient(intents=intents)
+
+    async def _reply_chart(self, target_type: str, openid: str,
+                           message: Any) -> None:
+        """发送 7 日净值 PNG；失败降级纯文本。"""
+        try:
+            png = await asyncio.to_thread(self.processor.chart_png, days=7)
+        except Exception as exc:  # noqa: BLE001
+            png, err = None, str(exc)
+        else:
+            err = ""
+        if not png:
+            await message.reply(
+                content=f"净值图生成失败：{err or '权益历史不足'}（已降级为文本）")
+            return
+        try:
+            await asyncio.to_thread(self.sender.send_image,
+                                    target_type, openid, png)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("发送净值图失败：%s", exc)
+            await message.reply(content=f"净值图发送失败：{exc}")
 
     def _load_cursor(self) -> dict[str, Any]:
         try:
@@ -142,6 +205,44 @@ class TradeQQBot:
             except Exception as exc:  # noqa: BLE001
                 log.warning("QQ 推送循环异常：%s", exc)
             await asyncio.sleep(15)
+
+    def _env_kind(self) -> str:
+        """当前推送环境（sim/live）。按 state.data_source 判定并缓存 60 秒。"""
+        now = time.time()
+        if getattr(self, "_env_cache_ts", 0) and now - self._env_cache_ts < 60:
+            return self._env_cache
+        try:
+            src = str(self.processor.get("/api/state").get("data_source") or "")
+        except Exception:  # noqa: BLE001
+            src = ""
+        env = "live" if src in ("live", "paper") else "sim"
+        self._env_cache, self._env_cache_ts = env, now
+        return env
+
+    def _notify_ok(self, category: str) -> bool:
+        """分级通知路由：实盘全量，模拟盘只推 protection 与 digest。"""
+        from .qqbot import notify_allowed  # noqa: PLC0415
+        q = self.cfg.qq
+        return notify_allowed(
+            self._env_kind(), category,
+            live_rule=str(getattr(q, "notify_live", "all") or "all"),
+            sim_rule=str(getattr(q, "notify_sim", "protection,digest") or ""),
+        )
+
+    @staticmethod
+    def _alert_category(item: dict) -> str:
+        """按告警内容归类通知类别。"""
+        text = str(item.get("text") or "")
+        lvl = str(item.get("level") or "").lower()
+        if any(k in text for k in ("熔断", "止损", "保护单", "点差", "冷却", "风控")):
+            return "protection"
+        if item.get("card"):
+            return "exit"
+        if "开仓" in text or "建仓" in text:
+            return "entry"
+        if "进化" in text or "策略推送" in text:
+            return "evolve"
+        return "protection" if lvl in ("warn", "error") else "entry"
 
     def _push_alerts(self) -> None:
         since = int(self.cursor.get("alert_id") or 0)
@@ -180,12 +281,46 @@ class TradeQQBot:
                 self._save_cursor()
                 continue
             card = item.get("card")
+            if not self._notify_ok(self._alert_category(item)):
+                # 分级静默：模拟盘的普通开平仓不推，避免刷屏
+                self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
+                self._save_cursor()
+                continue
+            env_tag = "🟢【实盘】" if self._env_kind() == "live" else "🔵【模拟】"
             if card:
                 # 平仓记录带结构化数据 → 绘制图片卡片推送
                 self._push_card(card)
-            text = f"[{item.get('level','info').upper()}] {item.get('text','')}"
-            for target in self.targets:
-                self.sender.send(target["type"], target["id"], text)
+            text = f"{env_tag} [{item.get('level','info').upper()}] {item.get('text','')}"
+            sent_card = False
+            q = self.cfg.qq
+            if getattr(q, "enable_buttons", True):
+                try:
+                    from . import qq_cards  # noqa: PLC0415
+                    cat = self._alert_category(item)
+                    if cat == "protection":
+                        built = qq_cards.card_alert(
+                            title="风控告警", desc=str(item.get("text") or ""),
+                            env=self._env_kind(),
+                            enable_buttons=True,
+                            template_id=str(getattr(q, "button_template_id", "") or ""),
+                        )
+                    else:
+                        built = qq_cards.card_digest(
+                            title=item.get("level", "info"),
+                            desc=str(item.get("text") or ""),
+                            env=self._env_kind(),
+                            enable_buttons=True,
+                            template_id=str(getattr(q, "button_template_id", "") or ""),
+                        )
+                    if built.get("kind") == "ark":
+                        for target in self.targets:
+                            self.sender.send_card(target["type"], target["id"], built["ark"])
+                        sent_card = True
+                except Exception as exc:  # noqa: BLE001 - 卡片失败必须降级文本
+                    log.warning("发送互动卡片失败，降级为文本：%s", exc)
+            if not sent_card:
+                for target in self.targets:
+                    self.sender.send(target["type"], target["id"], text)
             self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
             self._save_cursor()
 
@@ -223,7 +358,29 @@ class TradeQQBot:
             self._save_cursor()
 
     def run(self) -> None:
-        self.client.run(appid=self.cfg.qq.app_id, secret=self.cfg.qq.secret)
+        """WebSocket 长连接：主动外连官方网关（不开任何入站端口）。
+
+        内置指数退避自动重连（5s → 300s 封顶），心跳由 botpy 维护；
+        断线期间推送游标持久化在 cursor 文件，重连后从断点续推。
+        """
+        backoff = 5.0
+        max_backoff = 300.0
+        while True:
+            started = time.time()
+            try:
+                log.info("QQ WebSocket 连接中…（appid=%s）", self.cfg.qq.app_id)
+                self.client.run(appid=self.cfg.qq.app_id, secret=self.cfg.qq.secret)
+                log.warning("QQ WebSocket 连接正常退出")
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 任何异常都要重连
+                log.warning("QQ WebSocket 异常断开：%s", exc)
+            # 跑够 60 秒说明是真实稳定运行，重置退避；否则指数增长
+            if time.time() - started > 60:
+                backoff = 5.0
+            log.warning("%.0f 秒后重连 QQ 网关…", backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, max_backoff)
 
 
 def main() -> int:

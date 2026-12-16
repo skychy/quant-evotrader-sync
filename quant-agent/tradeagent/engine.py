@@ -24,6 +24,7 @@ import queue
 import threading
 import time
 from collections import deque
+from .log_ring import install_log_ring, recent as recent_log_ring
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -334,6 +335,8 @@ class Engine:
         self._signal_audit: deque = deque(maxlen=20)
         # 单币种止损冷却：{sym_key → 上次止损平仓时间戳}
         self._sl_cooldown: dict[str, float] = {}
+        # 运行日志环形缓冲（WARNING/ERROR，供 QQ /logs 指令查看）
+        install_log_ring()
 
         # 进化交易员策略注册：必须在构建槽位之前（槽位可能引用 evo_* 策略）。
         # 从当前环境的策略库文件合并进化策略进 REGISTRY/BUILDERS。
@@ -4946,6 +4949,17 @@ class Engine:
         key = sym_key(symbol)
         self._sl_cooldown[key] = time.time()
 
+    def _lock_symbol(self, symbol: str, minutes: float) -> None:
+        """临时锁币：把该币种的开仓冷却截止时间推到 now+minutes（插针避让）。"""
+        key = sym_key(symbol)
+        if not key:
+            raise ValueError("币种不能为空")
+        # 复用冷却表：存「上次止损时刻」，使冷却期恰好剩余 minutes 分钟
+        until = time.time() + float(minutes) * 60
+        self._sl_cooldown[key] = until - float(
+            getattr(self.cfg.risk, "cooldown_minutes_after_sl", 45.0) or 45.0) * 60
+        self.alert("warn", f"{key} 已锁定开仓 {float(minutes):.0f} 分钟（远程指令，避插针）")
+
     def _audit_signal(self, slot: Slot, sig: Signal, outcome: str,
                       reason: str = "") -> None:
         """记录信号去向审计（最近 20 条，含拦截原因）。"""
@@ -4958,6 +4972,10 @@ class Engine:
             "outcome": outcome,     # filled / htf_blocked / spread_blocked / cooldown_blocked / opposite_blocked
             "detail": reason,
         })
+
+    def recent_logs(self, limit: int = 15) -> list[str]:
+        """最近 N 行 WARNING/ERROR 运行日志（QQ /logs 指令用）。"""
+        return recent_log_ring(limit)
 
     def signal_audit(self, limit: int = 20) -> list[dict]:
         """返回最近 N 条信号审计记录（/api/status 暴露用）。"""
@@ -5211,6 +5229,7 @@ class Engine:
         "disable_slot",
         "disable_and_close_slot",
         "reset_breaker",
+        "lock_symbol",
     )
 
     def submit_command(self, cmd: dict) -> str:
@@ -5252,6 +5271,16 @@ class Engine:
                         )
                         self._save_state()
                     self.alert("warn", "熔断已人工复位，回撤基准重设为当前权益（今日盈亏不受影响）")
+                elif name == "lock_symbol":
+                    # 临时锁币：把该币种加入开仓冷却黑名单，避开插针行情
+                    sym = str(payload.get("symbol") or "")
+                    try:
+                        mins = float(payload.get("minutes") or 0)
+                    except (TypeError, ValueError):
+                        raise ValueError("minutes 必须是数字") from None
+                    if mins <= 0:
+                        raise ValueError("minutes 必须大于 0")
+                    self._lock_symbol(sym, mins)
                 elif name == "close_slot":
                     self._close_slot(str(payload.get("slot") or ""))
                 elif name == "close_all":

@@ -444,6 +444,18 @@ def make_handler(engine: Engine, cfg: Config):
                 # 写回失败不等于业务失败，禁止让上层据此误标计算错误。
                 pass
 
+        def _send_png(self, data: bytes) -> None:
+            """直接回写 PNG（QQ 净值图指令用）。"""
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def _send_file(self, path: Path) -> None:
             if not path.is_file():
                 self._send(404, {"error": "not found"})
@@ -586,6 +598,23 @@ def make_handler(engine: Engine, cfg: Config):
                     return
                 if path == "/api/strategies":
                     self._send(200, engine.list_strategies(qs.get("slot", [""])[0]))
+                    return
+                if path == "/api/chart/equity":
+                    # 最近 N 天权益曲线 PNG（QQ /chart 指令用）
+                    from . import charts  # noqa: PLC0415
+                    days = int((qs.get("days") or ["7"])[0] or 7)
+                    hist = engine.snapshot().get("equity_history") or []
+                    png = charts.equity_chart_png(hist, days=days,
+                                                  title=f"权益曲线（{days}日）")
+                    if not png:
+                        self._send(404, {"error": "权益数据不足，无法生成图表"})
+                        return
+                    self._send_png(png)
+                    return
+                if path == "/api/logs":
+                    # 最近 N 行 WARNING/ERROR 运行日志（QQ /logs 指令用）
+                    limit = max(1, min(200, int((qs.get("limit") or ["15"])[0] or 15)))
+                    self._send(200, {"lines": engine.recent_logs(limit)})
                     return
                 if path == "/api/alerts":
                     since = int((qs.get("since") or ["0"])[0] or 0)
