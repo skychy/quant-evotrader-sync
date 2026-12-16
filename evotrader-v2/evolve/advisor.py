@@ -61,10 +61,12 @@ def _collect_genes(data: dict | list) -> list[dict]:
 
 class StrategyAdvisor:
     def __init__(self, client: LLMClient | LLMRouter, *, generate_per_round: int = 2,
-                 max_tokens: int = 1200, temperature: float = 0.8):
+                 max_tokens: int = 1600, temperature: float = 0.8):
+        # 省 Token：reasoning 槽位默认 1600 封顶（原 1200 → 提高但严格约束纯 JSON）
+        from . import token_guard as TG
         self.client = client
         self.generate_per_round = max(0, int(generate_per_round))
-        self.max_tokens = max_tokens
+        self.max_tokens = min(int(max_tokens) or 1600, TG.REASONING_MAX_TOKENS)
         self.temperature = temperature
         self.last_error = ""
 
@@ -115,8 +117,13 @@ class StrategyAdvisor:
         return self._ask(user, n)
 
     def _ask(self, user: str, n: int) -> list[dict]:
+        # 省 Token：静态指令固定 system 最顶部（前缀缓存命中）；
+        # 纯 JSON 约束追加到 user 末尾；reasoning 槽位已封顶 1600。
+        from . import token_guard as TG
+        system = TG.build_system(SYSTEM_PROMPT)
+        user = user + "\n\n" + TG.OUTPUT_CONSTRAINT
         try:
-            data = self.client.chat_json(SYSTEM_PROMPT, user,
+            data = self.client.chat_json(system, user,
                                          max_tokens=self.max_tokens,
                                          temperature=self.temperature,
                                          tier="reasoning")
@@ -141,10 +148,19 @@ class StrategyAdvisor:
 
 
 def summarize_pool_for_prompt(scored: list[dict], limit: int = 10) -> str:
-    """（供页面/日志复用的种群摘要文本）"""
+    """（供页面/日志复用的种群摘要文本）
+
+    省 Token：用紧凑 JSON（无空格、无缩进）而非默认带空格的序列化，
+    并剔除冗余字段。
+    """
+    from . import token_guard as TG
     rows = []
     for item in scored[:limit]:
         m = item.get("metrics") or {}
-        rows.append(f"{item['gene'].get('name')}: fit={item.get('fitness')} "
-                    f"ret={m.get('avg_return_pct')}% wr={m.get('win_rate_pct')}%")
-    return json.dumps(rows, ensure_ascii=False)
+        rows.append({
+            "name": item["gene"].get("name"),
+            "fit": item.get("fitness"),
+            "ret": m.get("avg_return_pct"),
+            "wr": m.get("win_rate_pct"),
+        })
+    return TG.compact_json(rows)

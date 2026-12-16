@@ -188,6 +188,45 @@ class EvolutionEngine:
     def _latest_provider(self) -> str:
         return str(getattr(self._llm_client, "last_provider", "") or "")
 
+    def _llm_wake_allowed(self, scored: list[dict]) -> bool:
+        """省 Token：低频唤醒大模型。
+
+        日常参数微调交给本地遗传算法，只在以下情形唤醒 reasoning_model：
+          1. 每 N 代唤醒一次（默认每 5 代）；
+          2. 出现连续回撤瓶颈（最近若干代 fitness 无改善）；
+          3. 若配置了夜间半价优先窗口，且当前处于夜间窗口 → 放宽一次。
+
+        返回 True 表示本轮可以调用 LLM。
+        """
+        ev = self.cfg.evolution
+        every = max(1, int(getattr(ev, "llm_wake_every", 5) or 5))
+        gen = int(self.generation) + 1          # 即将进入的代
+        # 条件 1：每 N 代唤醒一次
+        periodic = (gen % every == 0) or gen == 1
+        # 条件 2：连续回撤瓶颈（最近 3 代 best_fitness 未改善）
+        plateau = False
+        try:
+            window = max(2, int(getattr(ev, "llm_plateau_window", 3) or 3))
+            hist = [h.get("best_fitness") for h in self.history[-window:]
+                    if h.get("best_fitness") is not None]
+            if len(hist) >= window and max(hist) <= hist[0] + 1e-9:
+                plateau = True
+        except Exception:  # noqa: BLE001
+            plateau = False
+        # 条件 3：夜间半价窗口优先
+        night = False
+        try:
+            from . import token_guard as TG
+            if bool(getattr(ev, "llm_night_prefer", False)):
+                night = TG.in_night_window()
+        except Exception:  # noqa: BLE001
+            night = False
+
+        allowed = periodic or plateau or night
+        if not allowed:
+            log.debug("LLM 跳过第 %d 代（低频唤醒：每 %d 代 / 瓶颈 / 夜间）", gen, every)
+        return allowed
+
     def _dataset_fingerprint(self) -> str:
         """E5：当前数据集指纹（symbols + interval + bars + 首尾时间 + 数据哈希）。
 
@@ -571,7 +610,7 @@ class EvolutionEngine:
 
         llm_quota = 0
         llm_candidates: list[dict] = []
-        if self._advisor is not None and self.cfg.llm.enabled:
+        if self._advisor is not None and self.cfg.llm.enabled and self._llm_wake_allowed(scored):
             llm_quota = max(0, min(int(self.cfg.llm.generate_per_round),
                                    int(size * max(0.0, ev.llm_rate))))
             if llm_quota:
@@ -1458,7 +1497,8 @@ class EvolutionEngine:
         if timeout_sec is not None:
             llm.timeout_sec = max(5, min(600, int(timeout_sec)))
         if max_tokens is not None:
-            llm.max_tokens = max(256, min(16384, int(max_tokens)))
+            # 省 Token：reasoning 槽位硬封顶 1600（不再允许拉到 16384）
+            llm.max_tokens = max(256, min(1600, int(max_tokens)))
         if enabled is not None:
             llm.enabled = bool(enabled)
         if generate_per_round is not None:

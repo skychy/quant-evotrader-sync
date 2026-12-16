@@ -56,7 +56,15 @@ class LLMClient:
 
     def chat(self, system: str, user: str, *, max_tokens: int = 1200,
              temperature: float = 0.8, tier: str = "") -> str:
-        """返回助手消息正文。网络错误与 5xx 重试，4xx 直接抛。"""
+        """返回助手消息正文。网络错误与 5xx 重试，4xx 直接抛。
+
+        省 Token：system 消息做前缀缓存归一化（静态指令固定顶部，
+        折叠空行），确保上游 Prefix Cache 命中；max_tokens 统一收口。
+        """
+        from . import token_guard as TG
+        system = TG.build_system(system)
+        mt = min(int(max_tokens) or 1200, TG.REASONING_MAX_TOKENS
+                 if tier == "reasoning" else TG.FAST_MAX_TOKENS)
         payload = {
             "model": self.resolve_model(tier),
             "messages": [
@@ -64,7 +72,7 @@ class LLMClient:
                 {"role": "user", "content": user},
             ],
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": mt,
             "stream": False,
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

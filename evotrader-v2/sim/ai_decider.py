@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import inspect
 import math
+import time
 import pandas as pd
 from . import llm, prompt as P, config as C
 from .engine import ZonePlan, BarDecision, EpisodeState
@@ -34,6 +35,53 @@ class AIDecider:
         self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
+        # ---- 省 Token 工程：波动过滤 + 状态指纹缓存 ----
+        # 默认 15 分钟相同市场特征桶直接复用上次结果；横盘死水零调用。
+        self._fp_cache: dict[str, tuple[float, Any]] = {}   # 指纹 → (过期ts, 结果)
+        self._fp_ttl = 900.0                                  # 15 分钟
+        self._last_price = None
+        self._last_atr = None
+        self._dead_market_skip = False                        # 本 tick 是否跳过调用
+
+    def _fingerprint(self, frame: pd.DataFrame) -> str:
+        """对当前 K 线帧做市场特征指纹（价格尾段 + ATR）。"""
+        try:
+            close = float(frame["close"].iloc[-1])
+            atr = float(frame["atr"].iloc[-1]) if "atr" in frame else 0.0
+            window = [float(x) for x in frame["close"].tail(40)]
+        except Exception:  # noqa: BLE001 - 取不到就退化为无指纹
+            return ""
+        try:
+            from evolve.token_guard import market_fingerprint
+            return market_fingerprint(price=close, atr=atr, window=window)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _reuse_or_call(self, phase: str, frame: pd.DataFrame,
+                       system: str, user: str, max_tokens: int,
+                       call_fn):
+        """带指纹缓存的调用（**仅用于 plan 盘面快检**，不用于逐根 decide）。
+
+        横盘/相同市场特征桶内直接复用上次结果；返回深拷贝，
+        避免调用方改写缓存对象。命中时 self._last_reused=True。
+        """
+        import copy
+        fp = self._fingerprint(frame)
+        now = time.time()
+        self._last_reused = False
+        if fp:
+            hit = self._fp_cache.get(fp)
+            if hit and hit[0] > now:
+                self._last_reused = True
+                _LOG.debug("AI %s 命中状态指纹缓存（复用上次盘面快检结果）", phase)
+                return copy.deepcopy(hit[1])
+        result = call_fn()
+        if fp:
+            self._fp_cache[fp] = (now + self._fp_ttl, copy.deepcopy(result))
+            if len(self._fp_cache) > 32:
+                for k in sorted(self._fp_cache, key=lambda k: self._fp_cache[k][0])[:8]:
+                    self._fp_cache.pop(k, None)
+        return result
 
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
@@ -104,7 +152,15 @@ class AIDecider:
                                            extra=self._extra("plan"))       # 辅助数据放在最新K线之前
 
         self._begin_turn("plan", system, user)
-        d, raw = self._ask_json(system, user, self.mtp, "plan")
+        # 省 Token：fast 槽位 max_tokens 封顶 + 状态指纹缓存（15 分钟复用）
+        from evolve.token_guard import FAST_MAX_TOKENS, OUTPUT_CONSTRAINT
+        capped = min(self.mtp or FAST_MAX_TOKENS, FAST_MAX_TOKENS)
+        user = user + "\n\n" + OUTPUT_CONSTRAINT
+
+        def _do_call():
+            return self._ask_json(system, user, capped, "plan")
+        d, raw = self._reuse_or_call("plan", warmup, system, user, capped, _do_call)
+        self.last_trace["reused"] = getattr(self, "_last_reused", False)
         extra_user = user
         self.last_trace["raw_output"] = raw
         if d is None:
@@ -184,8 +240,14 @@ class AIDecider:
                                              extra=self._extra(mode))
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
+        # 省 Token：逐根 decide 属 fast 高频槽位，max_tokens 封顶 350 + 纯 JSON 约束。
+        # 注意：decide **不做**指纹缓存 —— 缓存会重放过期下单指令，
+        # 而持仓状态（刚成交/刚平仓）随时在变，复用等于下错单。
+        from evolve.token_guard import FAST_MAX_TOKENS, OUTPUT_CONSTRAINT
+        capped_decide = min(self.mtd or FAST_MAX_TOKENS, FAST_MAX_TOKENS)
+        user = user + "\n\n" + OUTPUT_CONSTRAINT
         self._begin_turn(phase, system, user, cards_text)
-        d, raw = self._ask_json(system, user, self.mtd, phase)
+        d, raw = self._ask_json(system, user, capped_decide, phase)
         # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
         extra_user = user
         if d is not None and atr > 0:
@@ -204,7 +266,7 @@ class AIDecider:
                     f"不够。规则要求 TP1 距入场至少 {min_tp1_pts:.2f} 点"
                     f"（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}）。"
                     f"请把 TP1 放到更远的结构目标重做这次决策，其它字段照常，只输出 JSON。")
-                d2, raw2 = self._ask_json(system, extra_user, self.mtd, phase)
+                d2, raw2 = self._ask_json(system, extra_user, capped_decide, phase)
                 if d2 is None:
                     break
                 d, raw = d2, raw2

@@ -60,7 +60,7 @@ class LLMCfg:
     timeout_sec: int = 60
     # Qwen3 等思考模型会先消耗 reasoning token；1200 时实测会只输出思考、
     # content 为空。默认放宽到 4096，页面可调。
-    max_tokens: int = 4096
+    max_tokens: int = 1600
     temperature: float = 0.8
     generate_per_round: int = 2   # 每代最多让 LLM 贡献几个候选基因
     fallback: LLMProviderCfg | None = None
@@ -89,6 +89,11 @@ class EvolutionCfg:
     elite: int = 2
     mutation_rate: float = 0.55
     llm_rate: float = 0.2          # 每代新生个体中由 LLM 建议所占比例上限
+    # 省 Token：低频唤醒大模型。日常微调交给本地遗传算法，
+    # 只在每 llm_wake_every 代或连续回撤瓶颈时唤醒 reasoning_model。
+    llm_wake_every: int = 5        # 每 N 代唤醒一次 LLM
+    llm_plateau_window: int = 3    # 连续 N 代 best_fitness 无改善 → 判为瓶颈
+    llm_night_prefer: bool = True  # 夜间半价时段优先窗口（00:00-06:00）
     seed: int = 20261212
     train_frac: float = 0.7
     # E7：三段切分 train/valid/test（valid 与 test 之和 <= 1-train_frac）

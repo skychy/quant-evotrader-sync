@@ -344,8 +344,8 @@ def build_review_messages(scores: list[dict], measure: dict | None = None) -> li
     lines.append(f"【规则打分器的推荐候选】{('、'.join(picks)) if picks else '无（没有 A/B 级组合）'}")
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": "\n".join(lines)},
+        {"role": "system", "content": SYSTEM_PROMPT.strip()},
+        {"role": "user", "content": "\n".join(lines) + "\n\n仅输出合法 JSON，禁止任何开场白、总结或冗余解释。"},
     ]
 
 
@@ -423,6 +423,28 @@ def _normalize(data: dict) -> dict:
     }
 
 
+_REVIEW_CACHE: dict[str, tuple[float, dict]] = {}
+_REVIEW_TTL = 1800.0   # 同一份打分 30 分钟内不重复复核（省 Token）
+
+
+def _review_fingerprint(scores: list[dict], measure: dict | None,
+                        cfg: AIConfig) -> str:
+    """打分结果 + 行情状态 + 模型配置 的指纹。相同则复用上次复核结论。"""
+    import hashlib
+    import json as _json
+    key_rows = [[s.get("strategy"), s.get("symbol"), s.get("timeframe"),
+                 s.get("score"), s.get("grade"), s.get("trades")]
+                for s in (scores or [])[:30]]
+    raw = _json.dumps({
+        "rows": key_rows,
+        "measure": measure or {},
+        "model": cfg.model,
+        "provider": cfg.provider,
+        "base_url": cfg.base_url,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
     """对打分结果做一次 AI 复核。
 
@@ -448,7 +470,15 @@ def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
         return {"ok": False, "degraded": True, "review": None, "error": "没有可复核的打分结果"}
 
     messages = build_review_messages(scores, measure)
-    res = _chat(c, messages)
+    # 省 Token：同一份打分（+同行情+同模型）30 分钟内直接复用上次结论，零调用
+    fp = _review_fingerprint(scores, measure, c)
+    _hit = _REVIEW_CACHE.get(fp)
+    if _hit and _hit[0] > time.time():
+        cached = dict(_hit[1])
+        cached["cached"] = True
+        return cached
+    # 省 Token：复核属 reasoning 深度任务，封顶 1600（原默认可能拉到几千）
+    res = _chat(c, messages, max_tokens=min(c.max_tokens or 1600, 1600))
     if not res.get("ok"):
         return {
             "ok": False, "degraded": True, "review": None,
@@ -475,7 +505,7 @@ def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
             "model": res.get("model", ""), "latency_ms": res.get("latency_ms", 0),
         }
 
-    return {
+    out = {
         "ok": True, "degraded": False,
         "review": norm,
         "model": res.get("model", ""),
@@ -484,6 +514,13 @@ def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
         "usage": res.get("usage") or {},
         "error": "",
     }
+    # 写入缓存（只缓存成功结果；失败下次仍重试）
+    if fp:
+        _REVIEW_CACHE[fp] = (time.time() + _REVIEW_TTL, dict(out))
+        if len(_REVIEW_CACHE) > 16:
+            for k in sorted(_REVIEW_CACHE, key=lambda k: _REVIEW_CACHE[k][0])[:4]:
+                _REVIEW_CACHE.pop(k, None)
+    return out
 
 
 def test_connection(cfg: Any) -> dict:

@@ -559,6 +559,30 @@ def _stream_chat(payload, base, sink, diagnostics=None, timeout: float = 180):
     return "".join(content), usage
 
 
+def _cap_tokens(max_tokens: int | None, tier: str) -> int | None:
+    """省 Token：按槽位统一收口 max_tokens（fast=350 / reasoning=1600）。
+
+    在这里收口而不是只靠调用方，是为了让任何新调用点都自动受保护。
+    """
+    try:
+        from evolve.token_guard import FAST_MAX_TOKENS, REASONING_MAX_TOKENS
+    except ImportError:
+        FAST_MAX_TOKENS, REASONING_MAX_TOKENS = 350, 1600
+    cap = REASONING_MAX_TOKENS if str(tier).lower() == "reasoning" else FAST_MAX_TOKENS
+    if max_tokens is None:
+        return cap
+    return min(int(max_tokens), cap)
+
+
+def _norm_system(system: str) -> str:
+    """静态指令归一化（折叠空行/去尾空白），提升上游 Prefix Cache 命中率。"""
+    try:
+        from evolve.token_guard import build_system
+        return build_system(system)
+    except ImportError:
+        return system
+
+
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
          retries: int = 3, *, diagnostics: dict | None = None,
@@ -567,6 +591,8 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
 
     tier: "fast"（高频逐棒，低延迟）或 "reasoning"（深度推理）；空=用主模型。
     """
+    max_tokens = _cap_tokens(max_tokens, tier)
+    system = _norm_system(system)
     payload = {
         "model": resolve_model(tier),
         "messages": [
@@ -667,6 +693,9 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     正文只取 content（思考只用于展示）。失败抛异常由上层兜底。
     tier: "fast"（高频逐棒）或 "reasoning"（深推理）；空=主模型。"""
     import json as _json
+
+    max_tokens = _cap_tokens(max_tokens, tier)
+    system = _norm_system(system)
     sink = on_piece or STREAM_SINK
     payload = {
         "model": resolve_model(tier),
