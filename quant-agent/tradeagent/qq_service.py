@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,8 @@ class TradeQQBot:
 
         self.cfg = cfg
         q = cfg.qq
+        self._reload_evt = threading.Event()
+        self._running = False
         intents = botpy.Intents.none()
         intents.public_messages = True
         self.client = self._make_client(botpy.Client, intents)
@@ -194,6 +197,7 @@ class TradeQQBot:
 
     async def _push_loop(self) -> None:
         last_news = 0.0
+        last_digest_day = ""
         while True:
             try:
                 if self.cfg.qq.push_alerts:
@@ -202,9 +206,33 @@ class TradeQQBot:
                 if self.cfg.qq.push_gate_news and now - last_news >= self.cfg.qq.news_interval_sec:
                     await asyncio.to_thread(self._push_news)
                     last_news = now
+                # 每日战报：到达 daily_report_hour 推送一次（同一天不重复）
+                hour = int(getattr(self.cfg.qq, "daily_report_hour", 8) or 8)
+                if hour > 0:
+                    day_key = time.strftime("%Y-%m-%d")
+                    if (day_key != last_digest_day
+                            and int(time.strftime("%H")) >= hour):
+                        await asyncio.to_thread(self._push_digest)
+                        last_digest_day = day_key
             except Exception as exc:  # noqa: BLE001
                 log.warning("QQ 推送循环异常：%s", exc)
             await asyncio.sleep(15)
+
+    def _push_digest(self) -> None:
+        """每日战报：状态 + 持仓 + 近 5 笔成交，按分级通知路由。"""
+        if not self._notify_ok("digest"):
+            return
+        try:
+            status = self.processor.get("/api/state")
+            tag = "🟢【实盘】" if self._env_kind() == "live" else "🔵【模拟】"
+            text = (f"{tag} 每日战报 {time.strftime('%Y-%m-%d')}\n"
+                    f"权益 {status.get('equity')} USDT · 日初 {status.get('day_start_equity')} USDT\n"
+                    f"持仓 {len(status.get('positions') or [])} 个 · "
+                    f"{'DRY-RUN' if status.get('dry_run') else '实盘'}")
+            for target in self.targets:
+                self.sender.send(target["type"], target["id"], text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("每日战报推送失败：%s", exc)
 
     def _env_kind(self) -> str:
         """当前推送环境（sim/live）。按 state.data_source 判定并缓存 60 秒。"""
@@ -362,10 +390,20 @@ class TradeQQBot:
 
         内置指数退避自动重连（5s → 300s 封顶），心跳由 botpy 维护；
         断线期间推送游标持久化在 cursor 文件，重连后从断点续推。
+        reload() 置位 _reload_evt 以触发即时重连（个人中心保存后热更新）。
         """
+        self._running = True
         backoff = 5.0
         max_backoff = 300.0
-        while True:
+        while self._running:
+            # 热重载信号：立即退出当前连接，下一轮用新配置重连
+            if self._reload_evt.is_set():
+                self._reload_evt.clear()
+                log.info("QQ 配置已热更新，正在重连网关…")
+                try:
+                    self.client.close()
+                except Exception:  # noqa: BLE001
+                    pass
             started = time.time()
             try:
                 log.info("QQ WebSocket 连接中…（appid=%s）", self.cfg.qq.app_id)
@@ -381,6 +419,120 @@ class TradeQQBot:
             log.warning("%.0f 秒后重连 QQ 网关…", backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, max_backoff)
+
+    def reload(self) -> None:
+        """请求重连（个人中心保存 QQ 配置后调用）。"""
+        self._reload_evt.set()
+        log.info("QQ 机器人收到热重载请求")
+
+    def stop(self) -> None:
+        self._running = False
+        self._reload_evt.set()
+
+
+# --------------------------------------------------------------------------- #
+# 模块级单例 + 同 AppID 防 WebSocket 互踢保护
+# --------------------------------------------------------------------------- #
+_QQ_BOT: "TradeQQBot | None" = None
+_BOT_LOCK = threading.Lock()
+
+
+class _WSLock:
+    """同 AppID 的 WebSocket 租约锁：8787（实盘）优先，8788 让位。
+
+    用 /tmp/qq_ws_<appid>.lock 文件 + 端口优先级做选举：
+    低端口（8787）拥有 WebSocket 接收指令；高端口（8788）只走 HTTP
+    主动推送（OpenAPI 不受单连接限制），不建 WebSocket，避免互踢。
+    """
+
+    def __init__(self, app_id: str, api_port: int):
+        self.app_id = str(app_id or "").strip()
+        self.api_port = int(api_port or 0)
+        self.lock_path = Path(f"/tmp/qq_ws_{self.app_id or 'x'}.lock")
+
+    def should_hold_ws(self) -> bool:
+        """是否由本节点维护 WebSocket 接收指令。
+
+        同 AppID 多个实例时，只让「最小端口」的节点建连（8787 优先）。
+        其余节点返回 False，仅走 HTTP 推送。本机单实例时返回 True。
+        """
+        if not self.app_id:
+            return False
+        try:
+            # 读已登记端口；若已有更小端口的存活节点，本节点让位
+            existing = []
+            if self.lock_path.exists():
+                for line in self.lock_path.read_text(
+                        encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if line:
+                        try:
+                            existing.append(int(line))
+                        except ValueError:
+                            continue
+            # 若没有登记，或本节点端口已是最小，则持有
+            if not existing or self.api_port <= min(existing):
+                # 登记本节点端口
+                self.lock_path.write_text(
+                    f"{self.api_port}\n", encoding="utf-8")
+                return True
+            return False
+        except Exception:  # noqa: BLE001 - 锁文件失败则按本机单实例处理
+            return True
+
+    def release(self) -> None:
+        try:
+            if self.lock_path.exists():
+                self.lock_path.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def ensure_qq_bot(cfg: Any) -> "TradeQQBot | None":
+    """确保 QQ 机器人守护线程在跑（个人中心保存后热重载入口）。
+
+    返回正在运行的 bot；未启用/凭证缺失/非持有 WebSocket 节点返回 None。
+    同 AppID 防冲突：仅持有 WebSocket 的节点建连，其余走 HTTP 推送。
+    """
+    global _QQ_BOT
+    q = getattr(cfg, "qq", None)
+    if q is None or not q.enabled:
+        return None
+    if not q.app_id or not q.secret:
+        return None
+    api_port = int(getattr(cfg, "api", None) and getattr(cfg.api, "port", 0) or 0)
+    ws = _WSLock(q.app_id, api_port)
+    if not ws.should_hold_ws():
+        log.info("检测到同 AppID 的更低端口节点持有 WebSocket，"
+                 "本节点（端口 %s）仅走 HTTP 主动推送，不建 WebSocket。",
+                 api_port)
+        return None
+    with _BOT_LOCK:
+        if _QQ_BOT is None or not getattr(_QQ_BOT, "_running", False):
+            try:
+                _QQ_BOT = TradeQQBot(cfg)
+                threading.Thread(target=_QQ_BOT.run, name="qq-official",
+                                 daemon=True).start()
+                log.info("QQ 机器人守护线程已启动（appid=%s，端口=%s）",
+                         q.app_id, api_port)
+            except Exception as exc:  # noqa: BLE001
+                log.error("QQ 机器人启动失败（交易继续运行）：%s", exc)
+                return None
+        else:
+            # 已运行：更新配置并请求重连（热重载）
+            _QQ_BOT.cfg = cfg
+            _QQ_BOT.reload()
+            log.info("QQ 机器人配置已热更新，请求重连")
+        return _QQ_BOT
+
+
+def reload_qq_bot(cfg: Any) -> bool:
+    """强制重连（个人中心保存后调用）。"""
+    bot = ensure_qq_bot(cfg)
+    if bot is None:
+        return False
+    bot.reload()
+    return True
 
 
 def main() -> int:
@@ -403,7 +555,12 @@ def main() -> int:
     except ImportError:
         print("缺少依赖，请先执行：pip install qq-botpy")
         return 2
-    TradeQQBot(cfg).run()
+    bot = ensure_qq_bot(cfg)
+    if bot is None:
+        print("本节点未持有 WebSocket（同 AppID 更低端口节点已接管），"
+              "仅走 HTTP 主动推送；如需独占请关闭 8787 的 QQ 或改端口。")
+        return 2
+    bot.run()
     return 0
 
 

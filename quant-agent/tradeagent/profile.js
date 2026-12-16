@@ -1140,6 +1140,13 @@
     $("pf-qq-alerts").value = d.push_alerts === false ? "0" : "1";
     $("pf-qq-news").value = d.push_gate_news === false ? "0" : "1";
     $("pf-qq-interval").value = d.news_interval_sec || 300;
+    $("pf-qq-report-hour").value = d.daily_report_hour || 8;
+    $("pf-qq-owners").value = d.owner_openids || "";
+    $("pf-qq-template").value = d.button_template_id || "";
+    $("pf-qq-buttons").value = d.enable_buttons === false ? "0" : "1";
+    $("pf-qq-notify-sim").value = d.notify_sim || "protection,digest";
+    $("pf-qq-confirm-ttl").value = d.confirm_ttl_sec || 15;
+    $("pf-qq-report-hour").value = d.daily_report_hour || 8;
   }
 
   async function openQQModal() {
@@ -1157,6 +1164,13 @@
       push_alerts: $("pf-qq-alerts").value === "1",
       push_gate_news: $("pf-qq-news").value === "1",
       news_interval_sec: Number($("pf-qq-interval").value) || 300,
+      daily_report_hour: Number($("pf-qq-report-hour").value) || 8,
+      owner_openids: $("pf-qq-owners").value.trim(),
+      button_template_id: $("pf-qq-template").value.trim(),
+      enable_buttons: $("pf-qq-buttons").value === "1",
+      notify_sim: $("pf-qq-notify-sim").value,
+      daily_report_hour: Number($("pf-qq-report-hour").value) || 8,
+      confirm_ttl_sec: Number($("pf-qq-confirm-ttl").value) || 15,
     };
     const secret = $("pf-qq-secret").value.trim();
     if (secret && secret.indexOf("*") < 0 && secret.indexOf("…") < 0) body.app_secret = secret;

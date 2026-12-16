@@ -1390,6 +1390,13 @@ class Engine:
             "push_gate_news": bool(cfg.push_gate_news),
             "news_interval_sec": cfg.news_interval_sec,
             "agent_url": cfg.agent_url,
+            "button_template_id": cfg.button_template_id,
+            "enable_buttons": bool(cfg.enable_buttons),
+            "owner_openids": cfg.owner_openids,
+            "notify_live": cfg.notify_live,
+            "notify_sim": cfg.notify_sim,
+            "daily_report_hour": cfg.daily_report_hour,
+            "confirm_ttl_sec": cfg.confirm_ttl_sec,
             "key_status": st,
             "env_path": str(self._env_path()),
             "docs_url": "https://bot.qq.com/",
@@ -1420,6 +1427,28 @@ class Engine:
                 raise ValueError("news_interval_sec 必须是 60~3600 的整数") from None
         if "agent_url" in payload:
             new.agent_url = str(payload.get("agent_url") or "").strip().rstrip("/")
+        # ── 新字段：互动按钮 / 白名单 / 分级通知 / 二次确认 ──
+        if "button_template_id" in payload:
+            new.button_template_id = str(payload.get("button_template_id") or "").strip()
+        if "enable_buttons" in payload:
+            new.enable_buttons = bool(payload.get("enable_buttons"))
+        if "owner_openids" in payload:
+            new.owner_openids = str(payload.get("owner_openids") or "").strip()
+        if "notify_live" in payload:
+            new.notify_live = str(payload.get("notify_live") or "all").strip() or "all"
+        if "notify_sim" in payload or "sim_notify_mode" in payload:
+            new.notify_sim = str(
+                payload.get("notify_sim", payload.get("sim_notify_mode")) or "").strip()
+        if "daily_report_hour" in payload:
+            try:
+                new.daily_report_hour = max(0, min(23, int(payload.get("daily_report_hour"))))
+            except (TypeError, ValueError):
+                raise ValueError("daily_report_hour 必须是 0~23 的整数") from None
+        if "confirm_ttl_sec" in payload:
+            try:
+                new.confirm_ttl_sec = max(5.0, min(300.0, float(payload.get("confirm_ttl_sec"))))
+            except (TypeError, ValueError):
+                raise ValueError("confirm_ttl_sec 必须是 5~300 的数字") from None
         if new.enabled and (not new.app_id or not (new.secret or str(payload.get("app_secret") or "").strip())):
             raise ValueError("启用 QQ 机器人必须填写 App ID 和 App Secret")
 
@@ -1445,12 +1474,32 @@ class Engine:
                 "push_gate_news": new.push_gate_news,
                 "news_interval_sec": new.news_interval_sec,
                 "agent_url": new.agent_url,
+                "button_template_id": new.button_template_id,
+                "enable_buttons": new.enable_buttons,
+                "owner_openids": new.owner_openids,
+                "notify_live": new.notify_live,
+                "notify_sim": new.notify_sim,
+                "daily_report_hour": new.daily_report_hour,
+                "confirm_ttl_sec": new.confirm_ttl_sec,
             }
             self._save_state()
+        # 热重载：保存后立即拉起/重连 QQ 守护线程，无需 SSH 重启服务
+        self._reload_qq_hot(new)
         if new.enabled:
-            self.alert("info", "QQ 官方机器人已启用；接收消息需要运行 qq_service 进程")
+            self.alert("info", "QQ 官方机器人已启用并已热重载（无需重启服务）")
         return {"ok": True, "key_changed": key_changed, "config": self.qq_config(),
-                "message": "QQ 机器人配置已保存"}
+                "message": "QQ 机器人配置已保存并已热重载"}
+
+    def _reload_qq_hot(self, new_qq: Any) -> None:
+        """个人中心保存 QQ 配置后热重载守护线程（无需 SSH 重启）。
+
+        失败只告警，绝不影响交易主循环。
+        """
+        try:
+            from .qq_service import ensure_qq_bot  # noqa: PLC0415
+            ensure_qq_bot(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("QQ 机器人热重载失败（配置已保存，重启服务后生效）：%s", exc)
 
     def test_qq_connection(self, payload: dict | None = None) -> dict:
         cfg = getattr(self.cfg, "qq", None)

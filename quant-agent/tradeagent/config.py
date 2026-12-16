@@ -365,6 +365,12 @@ class QQCfg:
     # 实盘全量推送；模拟盘默认只推 protection 告警与每日 digest 战报
     notify_live: str = "all"          # all | protection,digest | none
     notify_sim: str = "protection,digest"
+    # 每日战报推送时刻（0-23 点；0 或负数表示关闭）
+    daily_report_hour: int = 8
+    # 每日战报推送时刻（0-23 点；0 或负数表示关闭）
+    daily_report_hour: int = 8
+    # 每日战报推送时刻（24 小时制，0~23）；0 = 关闭每日战报
+    daily_report_hour: int = 8
     # 高危动作二次确认有效期（秒）
     confirm_ttl_sec: float = 15.0
 

@@ -164,13 +164,18 @@ def main() -> int:
 
     # QQ 官方机器人作为守护线程随交易 Agent 一起启动。SDK 不可用或凭证缺失
     # 只记录日志，绝不挡住交易主循环。
+    # 同 AppID 防冲突：ensure_qq_bot 内部做端口选举，仅低端口节点建 WebSocket，
+    # 其余走 HTTP 主动推送。个人中心保存后由 set_qq_config 调 ensure_qq_bot 热重载。
     if getattr(cfg, "qq", None) and cfg.qq.enabled:
         try:
-            from .qq_service import TradeQQBot
+            from .qq_service import ensure_qq_bot
             if cfg.qq.agent_url in ("", "http://127.0.0.1:8787") and cfg.api.port != 8787:
                 cfg.qq.agent_url = f"http://127.0.0.1:{cfg.api.port}"
-            threading.Thread(target=TradeQQBot(cfg).run, name="qq-official", daemon=True).start()
-            log.info("QQ 官方机器人守护线程已启动")
+            bot = ensure_qq_bot(cfg)
+            if bot is not None:
+                log.info("QQ 官方机器人守护线程已启动/已在运行")
+            else:
+                log.info("QQ 机器人未启用或非 WebSocket 持有节点，仅按配置处理")
         except Exception as exc:  # noqa: BLE001
             log.error("QQ 官方机器人启动失败（交易继续运行）：%s", exc)
 

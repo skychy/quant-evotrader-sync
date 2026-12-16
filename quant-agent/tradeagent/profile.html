@@ -351,6 +351,38 @@
                placeholder="user:OPENID,group:OPENID" />
         <div class="pf-field-hint">单聊先发「我的ID」，填 user:返回的OpenID；群里 @机器人发「群ID」，填 group:返回的OpenID。不要填 QQ 号或群号，需主动消息权限。</div>
       </div>
+      <div class="pf-field">
+        <label for="pf-qq-owners">Owner OpenID <span class="pf-opt">（选填，控制指令白名单）</span></label>
+        <input type="text" id="pf-qq-owners" autocomplete="off" spellcheck="false"
+               placeholder="OPENID,OPENID" />
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-template">按钮卡片模板 ID <span class="pf-opt">（选填，留空降级纯文本）</span></label>
+        <input type="text" id="pf-qq-template" autocomplete="off" spellcheck="false"
+               placeholder="例如：tpl_xxxxxxxx" />
+      </div>
+      <div class="pf-field-row">
+        <div class="pf-field">
+          <label for="pf-qq-buttons">互动按钮</label>
+          <select id="pf-qq-buttons"><option value="1">启用</option><option value="0">关闭（降级纯文本）</option></select>
+        </div>
+        <div class="pf-field">
+          <label for="pf-qq-confirm-ttl">二次确认有效期（秒）</label>
+          <input type="number" id="pf-qq-confirm-ttl" min="5" max="300" step="5" value="15" />
+        </div>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-notify-sim">模拟盘通知模式 <span class="pf-opt">（防刷屏）</span></label>
+        <select id="pf-qq-notify-sim">
+          <option value="protection,digest">仅保护告警+每日战报（默认）</option>
+          <option value="all">全量推送</option>
+          <option value="none">不推送</option>
+        </select>
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-report-hour">每日战报时刻 <span class="pf-opt">（0~23 点，0=关闭）</span></label>
+        <input type="number" id="pf-qq-report-hour" min="0" max="23" step="1" value="8" />
+      </div>
       <div class="pf-field-row">
         <div class="pf-field">
           <label for="pf-qq-alerts">WEEX 告警</label>
@@ -364,6 +396,10 @@
       <div class="pf-field">
         <label for="pf-qq-interval">新闻检查间隔（秒）</label>
         <input type="number" id="pf-qq-interval" min="60" max="3600" step="60" value="300" />
+      </div>
+      <div class="pf-field">
+        <label for="pf-qq-report-hour">每日战报时刻 <span class="pf-opt">（0~23 点，0=关闭）</span></label>
+        <input type="number" id="pf-qq-report-hour" min="0" max="23" step="1" value="8" />
       </div>
       <a class="pf-modal-link" href="https://bot.qq.com/" target="_blank" rel="noreferrer">
         不知道如何获取机器人凭证？查看开放平台 <span class="arrow">›</span>
