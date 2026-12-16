@@ -1185,6 +1185,25 @@
     loadExperience(true);
   });
 
+  // 送进策略库：把当前冠军推送到 quant-agent 模拟盘策略库（三段式第 1 步）
+  $("btn-deploy-lib").addEventListener("click", function () {
+    var btn = $("btn-deploy-lib"), st = $("deploy-state");
+    btn.disabled = true;
+    st.textContent = "推送中…";
+    api("/api/evolve/deploy", { method: "POST", body: "{}" })
+      .then(function (d) {
+        var name = (d.strategy && d.strategy.name) || "冠军";
+        st.textContent = "已推送「" + name + "」到模拟盘策略库，请到 8788 策略库查看/晋升实盘";
+        st.className = "hint ok";
+        btn.disabled = false;
+      })
+      .catch(function (e) {
+        st.textContent = "推送失败：" + e.message;
+        st.className = "hint err";
+        btn.disabled = false;
+      });
+  });
+
   refreshAll();
   refreshConsole();
   loadExperience(true);

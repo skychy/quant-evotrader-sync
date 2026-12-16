@@ -1054,3 +1054,59 @@ body[data-env="live"] #subtitle[data-env-label]::after{
 body[data-env="sim"] #subtitle[data-env-label]::after{
   background:#dbeafe;color:#2563eb;border:1px solid #93c5fd;
 }
+
+/* ── 进化交易员卡片（EvoTrader）── */
+.lib-card.evo {
+  border-color: #b9a6f0;
+  background: linear-gradient(180deg, #faf7ff 0%, #fbfcfe 60%);
+}
+.lib-evo-badge {
+  display: inline-block; margin: 2px 0 6px;
+  padding: 2px 8px; border-radius: 10px;
+  font-size: 11px; font-weight: 600;
+  background: #ede4ff; color: #5b34c4;
+  border: 1px solid #d9c9ff;
+}
+
+/* 实时多空信号徽章 */
+.lib-signal {
+  margin: 6px 0; padding: 6px 8px; border-radius: 8px;
+  font-size: 12px; border: 1px solid transparent;
+}
+.lib-signal b { font-size: 13px; }
+.lib-signal .ago { margin-left: 6px; font-size: 11px; opacity: .7; }
+.lib-signal .sig-reason { margin-top: 3px; font-size: 11px; opacity: .85; }
+.lib-signal.long  { background: #eaf7ef; color: #0b7a45; border-color: #bfe6ce; }
+.lib-signal.short { background: #fdecea; color: #b3261e; border-color: #f5c6c2; }
+.lib-signal.flat  { background: #f2f3f5; color: #5f6368; border-color: #e0e2e6; }
+
+/* 中文策略解释 */
+.lib-explain {
+  margin: 6px 0; padding: 7px 8px; border-radius: 8px;
+  background: #f7f8fb; border: 1px dashed #d6dbe6;
+  font-size: 11px; line-height: 1.55; color: #3c4250;
+}
+.lib-explain .ex-line { margin: 2px 0; }
+.lib-explain .cmp-row {
+  display: inline-block; margin-right: 8px;
+  padding: 1px 6px; border-radius: 6px;
+  background: #eef1f7; font-family: ui-monospace, Menlo, monospace;
+}
+.lib-explain .cmp-row i { font-style: normal; color: #6b7280; margin-left: 3px; }
+
+/* 战绩条 + 操作按钮 */
+.lib-stats {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  margin: 6px 0; font-size: 11px; color: #4a5160;
+}
+.lib-stats b { font-size: 12px; }
+.lib-stats b.pos { color: #c62828; }   /* 涨红 */
+.lib-stats b.neg { color: #2e7d32; }   /* 跌绿 */
+.lib-actions { display: flex; gap: 6px; margin-left: auto; }
+.btn-mini {
+  padding: 3px 9px; font-size: 11px; border-radius: 6px; cursor: pointer;
+  border: 1px solid #c7d3ee; background: #fff; color: #2c3e6b;
+}
+.btn-mini:hover { background: #f0f4ff; }
+.btn-mini.promote { border-color: #b9a6f0; color: #5b34c4; background: #f7f3ff; }
+.btn-mini.promote:hover { background: #efe7ff; }

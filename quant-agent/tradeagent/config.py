@@ -91,6 +91,16 @@ class RiskCfg:
     protection_stop_pct: float = 0.02     # 兜底止损：持仓无保护单时自动补挂
     signal_cooldown_sec: int = 300        # 同方向信号冷却，防止止损后立刻反手再进
 
+    # ── 执行保护（对标 Freqtrade / Hummingbot）──
+    # 同币种反向冲突：已有持仓的币种禁止再开反向单（避免对冲白交两份手续费）
+    block_opposite_side: bool = True
+    # 盘口点差保护：买一卖一价差 / 中间价 超过该比例时跳过市价开仓（防滑点穿仓）
+    spread_guard_pct: float = 0.0015
+    # 单策略失效熔断：连续止损 N 笔 → 暂停该槽位
+    strategy_loss_streak_limit: int = 4
+    # 单策略累计净亏损（USDT）达到该值 → 暂停该槽位；0 = 不启用
+    strategy_loss_usdt_limit: float = 15.0
+
     # 利润锁定：赚够目标利润就把本金划回现货/理财，只用盈利部分继续跑
     profit_lock_enabled: bool = False      # 默认关闭，避免影响现有用户
     profit_lock_principal: float = 50.0    # 初始本金（USDT）

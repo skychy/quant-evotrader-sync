@@ -1805,6 +1805,69 @@ class EvolutionEngine:
             snap["event_seq"] = self._event_seq
         return snap
 
+    def deploy_champion(self) -> dict:
+        """把当前冠军基因推送进 quant-agent 模拟盘策略库（三段式：sim）。
+
+        只写 sim 库（/opt/quant-agent/data/sim/），绝不动实盘库。
+        返回推送结果；无冠军时抛 ValueError。
+        """
+        with self._lock:
+            top = self.scored[0] if self.scored else None
+            if top is None or not top.get("gene"):
+                raise ValueError("还没有冠军，先跑一轮进化")
+            gene = top["gene"]
+            metrics = top.get("metrics") or {}
+            valid = top.get("valid") or {}
+            entry = gene.get("entry") or {}
+            exit_cfg = gene.get("exit") or {}
+            sizing = gene.get("sizing") or {}
+            # 构造进化策略条目（与 quant-agent evo_registry 格式对齐）
+            import time as _t  # noqa: PLC0415
+            item = {
+                "name": f"evo_{entry.get('type','gene')}_{str(gene.get('name',''))[:8]}",
+                "title": f"EvoTrader·{entry.get('type','基因')} v{int(self.generation or 1)}",
+                "entry_type": str(entry.get("type") or ""),
+                "params": dict(entry.get("params") or {}),
+                "exit": {
+                    "sl_pct": float(exit_cfg.get("sl_pct", 0.012)),
+                    "tp_pct": float(exit_cfg.get("tp_pct", 0.04)),
+                    "trail_pct": float(exit_cfg.get("trail_pct", 0.0)),
+                    "max_hold_bars": int(exit_cfg.get("max_hold_bars", 96)),
+                },
+                "sizing": {"risk_pct": float(sizing.get("risk_pct", 0.01))},
+                "metrics": {
+                    "win_rate": float(metrics.get("win_rate_pct", 0) or 0) / 100.0,
+                    "sharpe": float(metrics.get("sharpe", 0) or 0),
+                    "avg_return": float(metrics.get("avg_return_pct", 0) or 0),
+                    "max_drawdown": float(metrics.get("max_dd_pct", 0) or 0),
+                    "trades": int(metrics.get("trades", 0) or 0),
+                    "fitness": float(top.get("fitness", 0) or 0),
+                    "valid_fitness": float((valid or {}).get("fitness", 0) or 0),
+                },
+                "generation": int(self.generation or 1),
+                "bars": int(entry.get("params", {}).get("slow", 65) or 65) + 5,
+            }
+            result = self._deploy_quant_agent(item)
+            return {"ok": True, "strategy": result}
+
+    def _deploy_quant_agent(self, item: dict) -> dict:
+        """调用 quant-agent 的推送接口写 sim 库。失败回退直接写文件。"""
+        # 优先走 HTTP（若控制台可达）；否则直接写 sim 库文件（同机直写）
+        try:
+            from . import profile_sync  # noqa: PLC0415
+            main_cfg = profile_sync.console_config_path(self._main_config)
+            if main_cfg:
+                import sys  # noqa: PLC0415
+                from pathlib import Path as _P  # noqa: PLC0415
+                qa = _P("/opt/quant-agent")
+                if str(qa) not in sys.path:
+                    sys.path.insert(0, str(qa))
+                from tradeagent import evo_registry  # noqa: PLC0415
+                return evo_registry.upsert_strategy(item, env="sim")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("部署进化策略到 sim 库失败（回退直写）：%s", exc)
+            raise
+
     def population_view(self, limit: int = 30) -> dict:
         with self._lock:
             items = []

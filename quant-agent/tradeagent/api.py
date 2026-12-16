@@ -860,6 +860,36 @@ def make_handler(engine: Engine, cfg: Config):
                 self._send(200, result)
                 return
 
+            if path in ("/api/evo/push", "/api/evo/promote"):
+                # 三段式晋升：evotrader 只推 sim 库；promote 人工确认才复制到 live。
+                try:
+                    from . import evo_registry  # noqa: PLC0415
+                    if path == "/api/evo/push":
+                        item = dict(body.get("strategy") or body)
+                        item.setdefault("name", str(body.get("name") or ""))
+                        env = str(body.get("env") or "sim")
+                        # 强制只写 sim（防误推 live）
+                        result = evo_registry.upsert_strategy(item, env="sim")
+                        self._send(200, {"ok": True, "env": "sim", "strategy": result})
+                        return
+                    # promote：从 sim 复制到 live
+                    name = str(body.get("name") or "")
+                    if not name:
+                        raise ValueError("必须指定要晋升的策略名")
+                    result = evo_registry.promote_to_live(name)
+                    if result is None:
+                        self._send(404, {"ok": False, "error": f"策略 {name} 不在模拟盘库"})
+                        return
+                    self._send(200, {"ok": True, "env": "live", "strategy": result})
+                    return
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("evo 推送/晋升失败")
+                    self._send(500, {"ok": False, "error": str(exc)})
+                    return
+
             if path in ("/api/slot", "/api/strategy"):
                 slot_id = str(body.get("slot") or "")
                 try:

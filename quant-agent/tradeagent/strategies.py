@@ -119,7 +119,7 @@ class Spec:
         return {p.key: p.default for p in self.params}
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "name": self.name,
             "title": self.title,
             "category": self.category,
@@ -130,6 +130,15 @@ class Spec:
             "params": [p.to_dict() for p in self.params],
             "defaults": self.defaults,
         }
+        # 进化策略的中文解释（模块级 dict，避免 frozen Spec 挂属性）
+        try:
+            from . import evo_registry  # noqa: PLC0415
+            if self.name in evo_registry.EVO_EXPLAIN:
+                out["explain"] = evo_registry.EVO_EXPLAIN[self.name]
+                out["source"] = "evotrader"
+        except Exception:  # noqa: BLE001 - 附加信息缺失不影响主结构
+            pass
+        return out
 
 
 # --------------------------------------------------------------------------- #

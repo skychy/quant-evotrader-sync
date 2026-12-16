@@ -226,6 +226,16 @@ def dispatch_get(engine: EvolutionEngine, path: str, qs: dict) -> tuple[int, dic
         from . import profile_sync
         return 200, {"ok": True,
                      **profile_sync.profile_view(getattr(engine, "_main_config", None))}
+    if path == "/api/evolve/deploy":
+        # 三段式晋升第 1 步：把当前冠军推送到 quant-agent 模拟盘策略库（sim）。
+        # 只写 sim，绝不动实盘库；实盘需人工在策略库点「晋升至实盘」。
+        try:
+            return 200, engine.deploy_champion()
+        except ValueError as exc:
+            return 409, {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            log.exception("部署进化策略失败")
+            return 500, {"ok": False, "error": str(exc)[:300]}
     return 404, {"ok": False, "error": "not found"}
 
 

@@ -954,6 +954,19 @@ class CcxtBroker(Broker):
         t = self._call(self.ex.fetch_ticker, symbol)
         return float(t["last"])
 
+    def fetch_ticker(self, symbol: str) -> dict | None:
+        """取盘口（买一/卖一），用于点差保护。拿不到返回 None（不误拦）。"""
+        try:
+            t = self._call(self.ex.fetch_ticker, symbol)
+            if not isinstance(t, dict):
+                return None
+            bid, ask = t.get("bid"), t.get("ask")
+            if bid and ask:
+                return {"bid": float(bid), "ask": float(ask), "last": float(t.get("last") or 0)}
+            return None
+        except Exception:  # noqa: BLE001 - 点差保护尽力而为
+            return None
+
     def round_qty(self, symbol: str, qty: float) -> float:
         try:
             return float(self.ex.amount_to_precision(symbol, qty))
@@ -2159,6 +2172,23 @@ class WeexBroker(Broker):
                     self._mark_cache = px
                 return px
         raise BrokerError(PERMANENT, "行情里没有可用价格", data)
+
+    def fetch_ticker(self, symbol: str) -> dict | None:
+        """取盘口（买一/卖一）。用于点差保护。拿不到返回 None（不误拦）。"""
+        try:
+            # WEEX 合约盘口：GET /capi/v3/market/depth，bids/asks 按价排序
+            data = self._request("GET", "/capi/v3/market/depth",
+                                 {"symbol": self._sym(symbol), "limit": 5})
+            if not isinstance(data, dict):
+                return None
+            bids = data.get("bids") or []
+            asks = data.get("asks") or []
+            if not bids or not asks:
+                return None
+            return {"bid": float(bids[0][0]), "ask": float(asks[0][0]),
+                    "last": float(bids[0][0])}
+        except Exception:  # noqa: BLE001 - 盘口拿不到不拦
+            return None
 
 
 def build_broker(cfg: ExchangeCfg, *, risk_cfg: Any = None,

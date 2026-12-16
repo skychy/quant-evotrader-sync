@@ -318,6 +318,29 @@ class Engine:
         self._fee_bps_cache: dict[str, tuple[float, float]] = {}
         self._net_gate_warn: dict[str, float] = {}
 
+        # 策略库卡片实时信号快照：{strategy_name → {side, reason, at, symbol, timeframe}}
+        self._signal_snapshots: dict[str, dict] = {}
+        # 单策略连亏计数与累计净亏损（策略失效熔断用）
+        self._strategy_loss_streak: dict[str, int] = {}
+        self._strategy_loss_usdt: dict[str, float] = {}
+        from . import exec_guard  # noqa: PLC0415
+        self._strategy_loss_tracker = exec_guard.StrategyLossTracker()
+        # 盘口点差保护阈值（默认 >0.15% 跳过市价开仓）
+        self._spread_guard_pct = float(getattr(getattr(cfg, "risk", None),
+                                               "spread_guard_pct", 0.0015) or 0.0015)
+        # 同币种反向冲突保护：{sym_key → 当前持有方向}，阻止对冲白交手续费
+        self._dir_lock: dict[str, str] = {}
+
+        # 进化交易员策略注册：必须在构建槽位之前（槽位可能引用 evo_* 策略）。
+        # 从当前环境的策略库文件合并进化策略进 REGISTRY/BUILDERS。
+        try:
+            from . import evo_registry  # noqa: PLC0415
+            from . import strategies as _st  # noqa: PLC0415
+            evo_registry.register_into(_st.REGISTRY, _st.BUILDERS,
+                                       env=self._env_kind())
+        except Exception as exc:  # noqa: BLE001 - 注册失败不能阻断引擎启动
+            log.warning("进化策略注册失败（不影响内置策略）：%s", exc)
+
         self.slots: list[Slot] = self._build_slots(cfg)
         self.symbol = self.slots[0].symbol if self.slots else cfg.exchange.symbol
 
@@ -1979,27 +2002,49 @@ class Engine:
     def list_strategies(self, slot_id: str = "") -> dict:
         """策略库全量 + 指定槽位当前选中项 + 最近一次打分快照。
 
-        为什么要带分数：打分面板在页面下方，用户看策略库时根本没有上下文，
-        「该选哪个」只能靠滚下去一个个对照。把分数贴到卡片上，
-        点哪张就是看哪张 —— 这是这一步的全部目的。
+        为什么带分数：打分面板在页面下方，用户看策略库时根本没有上下文，
+        「该选哪个」只能靠滚下去一个个对照。
 
-        分数按槽位当前的 (标的, 周期) 匹配。打分是在一堆组合上算的，
-        卡片对应的是"这个策略跑我现在这个标的和周期会得多少分"，
-        所以标的或周期对不上时**不给分**，而不是给一个别处的分数 ——
-        那比不给更有害。
+        现在额外合并：
+          * evotrader 推送的进化策略（source=evotrader，卡片带徽标）
+          * 每张卡片的实时信号快照（做多/做空/观望 + 触发原因）
+          * 中文策略解释（align 内置策略）
+          * 模拟盘实战战绩（按策略名聚合 closed_trades）
         """
         slot = self.slot_by_id(slot_id) if slot_id else (self.slots[0] if self.slots else None)
         current = slot.cfg.name if slot else ""
         snap = self._score_snapshot()
         grades = self._score_index(snap, slot)
+        # 按策略名聚合当前环境的平仓战绩（模拟盘实战）
+        closed = self._env_closed()
+        by_name: dict[str, dict] = {}
+        for t in closed:
+            nm = str(t.get("strategy") or t.get("slot") or "")
+            agg = by_name.setdefault(nm, {"trades": 0, "wins": 0, "pnl": 0.0, "max_dd": 0.0})
+            agg["trades"] += 1
+            pnl = float(t.get("pnl_usdt") or t.get("net_pnl") or 0.0)
+            agg["pnl"] += pnl
+            if pnl > 0:
+                agg["wins"] += 1
+        items = []
+        for s in all_specs():
+            d = s.to_dict()
+            d["active"] = (s.name == current)
+            d["score"] = grades.get(s.name)
+            # 实时信号快照（徽章）
+            sig_snap = self.strategy_signal_snapshot(s)
+            d["signal"] = sig_snap
+            # 中文解释：to_dict 已为进化策略注入 explain，不要覆盖成 None
+            d.setdefault("explain", None)
+            # 模拟盘实战战绩
+            agg = by_name.get(s.name)
+            d["stats"] = agg or {"trades": 0, "wins": 0, "pnl": 0.0, "max_dd": 0.0}
+            items.append(d)
         return {
             "current": current,
             "slot": slot.id if slot else "",
             "categories": CATEGORY_LABELS,
-            "items": [
-                {**s.to_dict(), "active": s.name == current, "score": grades.get(s.name)}
-                for s in all_specs()
-            ],
+            "items": items,
             "scoring": {
                 "at": snap.get("at") or 0,
                 "age_sec": int(time.time() - (snap.get("at") or 0)) if snap.get("at") else 0,
@@ -4621,6 +4666,8 @@ class Engine:
                 if len(store) > 500:
                     del store[: len(store) - 500]
                 self._save_state()
+            # 策略失效熔断：记录本笔盈亏到连亏追踪器（纯内存 + 持久化）
+            self._on_strategy_close(str(rec.get("strategy") or ""), pnl_net, slot_id)
         except Exception as exc:  # noqa: BLE001 - 归档失败绝不能影响交易主流程
             self.alert("warn", f"[{slot_id}] 平仓归档失败（不影响交易）：{exc}")
             return None
@@ -5147,6 +5194,110 @@ class Engine:
             self.alert("error", f"[{slot.id}] 策略执行异常：{exc}，本 tick 跳过该槽位")
             return []
 
+    def _cache_signal_snapshot(self, slot: Slot, sigs: list[Signal]) -> None:
+        """把当前槽位最新信号写入策略库卡片的实时信号快照。
+
+        每张策略卡片要显示「现在这个策略对着它自己的标的+周期，是做多/做空/观望」。
+        这里只在有信号或明确空信号时更新，避免每 tick 都覆盖。
+        """
+        key = (slot.symbol, slot.cfg.timeframe)
+        self._signal_snapshots[slot.cfg.name] = {
+            "at": time.time(),
+            "side": sigs[0].position_side if sigs else "flat",
+            "reason": sigs[0].reason if sigs else "无信号（观望）",
+            "symbol": slot.symbol,
+            "timeframe": slot.cfg.timeframe,
+        }
+
+    def strategy_signal_snapshot(self, slot_cfg: StrategyCfg) -> dict | None:
+        """取某个策略配置的最新信号快照（卡片徽章用）。"""
+        snap = self._signal_snapshots.get(slot_cfg.name)
+        if not snap:
+            return None
+        side = snap.get("side", "flat")
+        badge = {"long": "做多", "short": "做空"}.get(side, "观望")
+        return {
+            "side": side,
+            "badge": badge,
+            "reason": snap.get("reason", ""),
+            "at": snap.get("at", 0),
+            "symbol": snap.get("symbol", ""),
+            "timeframe": snap.get("timeframe", ""),
+        }
+
+    # ────────────────────────────────────────────── 执行保护 ──────────────────
+    def _on_strategy_close(self, strategy: str, pnl_net: float, slot_id: str) -> None:
+        """整笔平仓后：更新连亏追踪，触发单策略失效熔断（暂停槽位+QQ告警）。"""
+        if not strategy:
+            return
+        try:
+            from . import exec_guard  # noqa: PLC0415
+            risk = getattr(self.cfg, "risk", None)
+            self._strategy_loss_tracker.on_close(strategy, pnl_net)
+            limit_streak = int(getattr(risk, "strategy_loss_streak_limit", 4) or 0)
+            limit_usdt = float(getattr(risk, "strategy_loss_usdt_limit", 15.0) or 0.0)
+            trip, why = self._strategy_loss_tracker.should_trip(
+                strategy, streak_limit=limit_streak, usdt_limit=limit_usdt)
+            if trip:
+                # 暂停该槽位（若当前槽位用的就是这个策略）
+                for s in self.slots:
+                    if s.cfg.name == strategy and s.enabled:
+                        self.set_slot_enabled(s.id, False, "strategy_breaker")
+                        self.alert("error",
+                                   f"[{s.id}] 策略失效熔断：{why}，已暂停该槽位"
+                                   f"（请在策略库重新装载或调参）")
+                    self._strategy_loss_tracker.reset(strategy)
+        except Exception as exc:  # noqa: BLE001 - 熔断逻辑失败不能阻断主流程
+            log.warning("策略失效熔断检查失败（不影响交易）：%s", exc)
+
+    def check_exec_guards(self, slot: Slot, signals: list[Signal],
+                          *, bid: float | None = None,
+                          ask: float | None = None) -> tuple[bool, str]:
+        """开仓前执行保护：同币种反向冲突 + 盘口点差保护。
+
+        返回 (是否放行, 拦截原因)。拦截时本 tick 跳过该槽位开仓。
+        bid/ask 由调用方注入（便于单测；为 None 时从 broker 取真实盘口）。
+        """
+        try:
+            from . import exec_guard  # noqa: PLC0415
+            risk = getattr(self.cfg, "risk", None)
+            # 1. 同币种反向冲突：已有持仓的币种，禁止反向开仓
+            if bool(getattr(risk, "block_opposite_side", True)):
+                want = signals[0].position_side.lower() if signals else ""
+                for s in self.slots:
+                    pos = getattr(s, "position", None)
+                    if pos is None or pos is False:
+                        continue
+                    existing = str(getattr(pos, "side", "") or "").lower()
+                    if exec_guard.opposite_side_conflict(existing, want):
+                        return False, (f"同币种反向冲突：已有 {existing}，"
+                                       f"拒开 {want}（防对冲白交手续费）")
+            # 2. 盘口点差保护：买一卖一价差异常放大时跳过市价开仓
+            lim = float(getattr(risk, "spread_guard_pct", 0.0015) or 0.0015)
+            if lim > 0:
+                bb, ba = bid, ask
+                if bb is None or ba is None:
+                    try:
+                        # 通用 fetch_ticker（CcxtBroker/WeexBroker 都实现）
+                        if hasattr(self.broker, "fetch_ticker"):
+                            tk = self.broker.fetch_ticker(slot.symbol)
+                            if isinstance(tk, dict):
+                                if bb is None:
+                                    bb = tk.get("bid")
+                                if ba is None:
+                                    ba = tk.get("ask")
+                    except Exception:  # noqa: BLE001
+                        pass
+                if bb is not None and ba is not None:
+                    blocked, sp = exec_guard.spread_blocks(bb, ba, lim)
+                    if blocked:
+                        return False, (f"盘口点差 {sp*100:.2f}% > "
+                                       f"阈值 {lim*100:.2f}%，跳过市价开仓防滑点穿仓")
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("执行保护检查异常（放行）：%s", exc)
+            return True, ""
+
     def tick(self) -> None:
         self._heartbeat()
 
@@ -5217,10 +5368,17 @@ class Engine:
             # 「我已经启动了策略，但看不到开始交易」最难自查的地方。
             slot.last_eval_at = time.time()
             slot.evals += 1
+            # 策略库卡片实时信号徽章：无论有无信号都更新快照
+            self._cache_signal_snapshot(slot, signals)
             if not signals:
                 continue
             slot.signals += len(signals)
             slot.last_signal_at = time.time()
+            # 执行保护：同币种反向冲突 + 盘口点差保护（放行才处理开仓）
+            allowed, block_reason = self.check_exec_guards(slot, signals)
+            if not allowed:
+                self.alert("info", f"[{slot.id}] 执行保护拦截：{block_reason}")
+                continue
             for sig in signals:
                 slot.last_reason = sig.reason
                 self._execute_entry(slot, sig, equity, positions)

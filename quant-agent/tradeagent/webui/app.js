@@ -560,7 +560,58 @@
 
   // ------------------------------------------------------------ 策略库
   function catLabel(cat) {
-    return (libData && libData.categories && libData.categories[cat]) || cat;
+    return (libData && libData.categories && libData.categories[cat]) || (cat === "evotrader" ? "进化交易员" : cat);
+  }
+
+  // 实时信号徽章：卡片上显示"这个策略现在对着自己的标的/周期，做多/做空/观望"。
+  function signalBadge(sig) {
+    if (!sig) return "";
+    const side = String(sig.side || "flat");
+    const cls = side === "long" ? "long" : side === "short" ? "short" : "flat";
+    const txt = side === "long" ? "🟢 做多" : side === "short" ? "🔴 做空" : "⚪ 观望";
+    const age = sig.at ? ageText(Date.now() / 1000 - sig.at) : "";
+    const reason = sig.reason ? esc(String(sig.reason).slice(0, 60)) : "";
+    return `<div class="lib-signal ${cls}">
+      <b>${txt}</b>${age ? `<span class="ago">${esc(age)}</span>` : ""}
+      ${reason ? `<div class="sig-reason">${reason}</div>` : ""}
+    </div>`;
+  }
+
+  // 中文策略解释块（进化策略专用，对齐内置策略的 desc/risk_note）。
+  function explainBlock(it) {
+    if (it.source !== "evotrader" && it.category !== "evotrader") return "";
+    const ex = it.explain || {};
+    const cmp = (ex.params_vs_default || []).map((r) =>
+      `<span class="cmp-row">${esc(r.label)} ${esc(r.value)}<i>(${esc(r.delta)})</i></span>`
+    ).join("");
+    return `<div class="lib-explain">
+      <div class="ex-line"><b>适用行情：</b>${esc(ex.market || "趋势")}</div>
+      <div class="ex-line"><b>原理：</b>${esc(ex.principle || it.desc || "")}</div>
+      <div class="ex-line"><b>参数对比默认：</b>${cmp || "—"}</div>
+      <div class="ex-line"><b>风控：</b>${esc(ex.risk_rule || "")}</div>
+    </div>`;
+  }
+
+  // 模拟盘实战战绩条 + 操作按钮（晋升至实盘 / 装载到槽位）。
+  function statsBlock(it) {
+    const st = it.stats || {};
+    const pnl = Number(st.pnl || 0);
+    const pnlCls = pnl > 0 ? "pos" : pnl < 0 ? "neg" : "";
+    const wr = st.trades ? (Number(st.wins || 0) / st.trades * 100).toFixed(0) : "—";
+    const isEvo = it.source === "evotrader" || it.category === "evotrader";
+    let btns = "";
+    if (isEvo) {
+      btns = `<div class="lib-actions">
+        <button class="btn-mini load-slot" data-name="${esc(it.name)}">装载到槽位</button>
+        <button class="btn-mini promote" data-name="${esc(it.name)}">晋升至实盘</button>
+      </div>`;
+    }
+    return `<div class="lib-stats">
+      <span>成交 <b>${st.trades || 0}</b></span>
+      <span>胜率 <b>${wr}%</b></span>
+      <span>净盈亏 <b class="${pnlCls}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}U</b></span>
+      ${btns}
+    </div>`;
   }
 
   function renderLibFilter(categories) {
@@ -619,17 +670,25 @@
         const params = Object.entries(it.defaults || {})
           .map(([k, v]) => `${k}=${v}`)
           .join(" · ");
-        return `<button class="lib-card ${it.active ? "active" : ""}" data-name="${esc(it.name)}">
+        const isEvo = it.source === "evotrader" || it.category === "evotrader";
+        const evoBadge = isEvo
+          ? '<span class="lib-evo-badge">🧬 进化交易员 / EvoTrader</span>'
+          : "";
+        return `<div class="lib-card ${it.active ? "active" : ""} ${isEvo ? "evo" : ""}" data-name="${esc(it.name)}">
           <div class="lib-top">
             <strong>${esc(it.title)}</strong>
             <span class="tag ${esc(it.category)}">${esc(catLabel(it.category))}</span>
           </div>
+          ${evoBadge}
           <p class="lib-desc">${esc(it.desc)}</p>
+          ${signalBadge(it.signal)}
+          ${explainBlock(it)}
+          ${statsBlock(it)}
           ${scoreBadge(it.score)}
           <div class="lib-meta">建议止损 ${(Number(it.stop_hint) * 100).toFixed(1)}%</div>
           <div class="lib-meta mono">${esc(params)}</div>
           ${it.active ? '<span class="lib-badge">该槽位运行中</span>' : ""}
-        </button>`;
+        </div>`;
       })
       .join("");
 
@@ -667,6 +726,21 @@
   });
 
   $("strategy-lib").addEventListener("click", async (ev) => {
+    // 操作按钮（装载到槽位 / 晋升至实盘）优先处理
+    const actBtn = ev.target.closest(".lib-actions button");
+    if (actBtn) {
+      const name = actBtn.dataset.name;
+      if (!name) return;
+      if (actBtn.classList.contains("promote")) {
+        await doPromote(name);
+        return;
+      }
+      if (actBtn.classList.contains("load-slot")) {
+        await doLoadSlot(name);
+        return;
+      }
+      return;
+    }
     const card = ev.target.closest(".lib-card");
     if (!card || card.classList.contains("active") || !libData) return;
     const name = card.dataset.name;
@@ -698,6 +772,53 @@
       alert("操作失败：" + err.message);
     }
   });
+
+  // 装载进化策略到当前槽位（调用 /api/command switch_strategy）
+  async function doLoadSlot(name) {
+    if (!selectedSlot) { alert("请先选择一个槽位"); return; }
+    try {
+      const first = await api("/api/command", {
+        method: "POST",
+        body: JSON.stringify({ cmd: "switch_strategy", payload: { slot: selectedSlot, name } }),
+      });
+      openModal(
+        `把 ${selectedSlot} 装载「${name}」`,
+        `${first.message}　该槽位止损将设为建议值。`,
+        async (code) => {
+          try {
+            await api("/api/command", {
+              method: "POST",
+              body: JSON.stringify({ cmd: "switch_strategy", code }),
+            });
+            strategyDirty = false;
+            await loadStrategies();
+            poll();
+          } catch (err) { alert("装载失败：" + err.message); }
+        }
+      );
+    } catch (err) { alert("装载失败：" + err.message); }
+  }
+
+  // 三段式晋升：模拟盘策略 → 复制到实盘库（人工确认，绝不覆盖运行中槽位）
+  async function doPromote(name) {
+    const spec = (libData.items || []).find((i) => i.name === name);
+    if (!spec) return;
+    const ok = confirm(
+      `确认将「${spec.title}」晋升至实盘策略库？\n` +
+      "这只复制到实盘库生成卡片，不会自动装载到运行中槽位。\n" +
+      "你需要到实盘控制台（8787）再手动装载。"
+    );
+    if (!ok) return;
+    try {
+      const r = await api("/api/evo/promote", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      alert("晋升成功：" + (r.strategy ? r.strategy.name : name) + "（实盘库）");
+    } catch (err) {
+      alert("晋升失败：" + err.message);
+    }
+  }
 
   // ------------------------------------------------------------ 槽位卡片交互
   $("slot-grid").addEventListener("click", async (ev) => {
