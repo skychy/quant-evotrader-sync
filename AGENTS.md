@@ -6,6 +6,22 @@
 
 ---
 
+## 最高优先级汇报纪律（GitHub 同步链接）
+
+> 本节优先级高于本文件其余全部内容。每次修改代码并提交后必须执行。
+
+每次修改代码并执行 `git commit` 后：
+
+1. 确认 `.git/hooks/post-commit` 已成功将代码推送到 `origin/main`
+   （`https://github.com/skychy/quant-evotrader-sync.git`）；
+   若网络波动未推上，**立即手动执行 `git push origin main` 补推**。
+2. 每次完成任务向我汇报时，**必须在回复最末尾单独一行附上最新的 GitHub Commit 完整链接**，
+   格式固定为：
+
+   最新代码提交：https://github.com/skychy/quant-evotrader-sync/commit/<完整commit_hash>
+
+---
+
 ## 1. 三套常驻服务定位（服务器 192.168.1.10）
 
 | 端口 | 服务 | 配置 | 说明 |
