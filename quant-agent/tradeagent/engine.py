@@ -335,6 +335,10 @@ class Engine:
         self._signal_audit: deque = deque(maxlen=20)
         # 单币种止损冷却：{sym_key → 上次止损平仓时间戳}
         self._sl_cooldown: dict[str, float] = {}
+        # /api/state 短缓存（网页轮询不重复打交易所）
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_cache: dict = {}
+        self._snapshot_ts = 0.0
         # 运行日志环形缓冲（WARNING/ERROR，供 QQ /logs 指令查看）
         install_log_ring()
 
@@ -1304,6 +1308,26 @@ class Engine:
 
         # 提交
         self.cfg.ai = new
+        # 保存新 Key → 立即清除熔断冷却（新 Key 可能已修复鉴权）
+        if key_changed:
+            try:
+                ai_mod.unlock_circuit()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                import sys as _sys  # noqa: PLC0415
+                # 推断 evotrader-v2 根：env 目录的上级（如 data/sim → 项目根）
+                _env_dir = Path(self._env_path()).resolve()
+                _evolve_root = _env_dir.parent.parent / "evotrader-v2"
+                if not _evolve_root.exists():
+                    _evolve_root = _env_dir.parent / "evotrader-v2"
+                _evolve_path = str(_evolve_root)
+                if _evolve_path not in _sys.path:
+                    _sys.path.insert(0, _evolve_path)
+                from evolve import llm as _evolve_llm  # noqa: PLC0415
+                _evolve_llm.unlock_circuit()
+            except Exception:  # noqa: BLE001
+                pass
         with self._state_lock:
             self.state["ai"] = {
                 "enabled": new.enabled,
@@ -2124,6 +2148,13 @@ class Engine:
         snap = self.state.get("scoring")
         return snap if isinstance(snap, dict) else {}
 
+    def set_ai_review_async(self, review: dict) -> None:
+        """后台 AI 复核完成后回写快照的 ai_review（不阻塞主循环）。"""
+        with self._state_lock:
+            scoring = self.state.setdefault("scoring", {})
+            scoring["ai_review"] = review
+            self._save_state()
+
     def _score_index(self, snap: dict, slot: Slot | None) -> dict[str, dict]:
         """把打分快照按策略名索引，只保留和该槽位标的/周期匹配的那些。"""
         if not snap or slot is None:
@@ -2177,6 +2208,12 @@ class Engine:
                 "error": s.get("error") or "",
             })
         with self._state_lock:
+            old_ai = (self.state.get("scoring") or {}).get("ai_review") or {}
+            new_ai = result.get("ai_review") or {}
+            # 竞态保护：新结果是 pending 占位、但已有真实结论（后台线程已回写）时，
+            # 保留真实结论，避免 pending 覆盖掉已完成的后台 AI 复核。
+            if new_ai.get("pending") and not old_ai.get("pending") and old_ai.get("ok") is not None:
+                new_ai = old_ai
             self.state["scoring"] = {
                 "at": int(result.get("generated_at") or time.time()),
                 "source": result.get("source") or "",
@@ -2190,7 +2227,7 @@ class Engine:
                 "recommendation": result.get("recommendation") or {},
                 # AI 复核结论也存：一键运行推荐按 AI 的 approve/reject
                 # 调整风险。AI 失效时这里是 ok=False/缺失，调用方自动降级。
-                "ai_review": result.get("ai_review") or {},
+                "ai_review": new_ai,
 
             }
             self._save_state()
@@ -6380,6 +6417,36 @@ class Engine:
                 },
             },
         }
+
+    def snapshot_cached(self, ttl: float = 1.0) -> dict:
+        """带 TTL 的快照缓存：/api/state 秒开。
+
+        broker.equity()/positions() 是同步交易所调用，慢时可拖数秒。
+        并发轮询只让一个请求打交易所，其余拿到 1 秒内的新鲜缓存。
+        """
+        now = time.time()
+        with self._snapshot_lock:
+            if now - self._snapshot_ts < float(ttl) and self._snapshot_cache is not None:
+                return self._snapshot_cache
+        # 不在锁内打交易所（避免慢调用阻塞其他轮询）；用单一锁保护读写，
+        # 非重入锁，绝不嵌套 acquire。
+        try:
+            snap = self.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            snap = None
+            log.warning("快照缓存拉取失败：%s", exc)
+        # 时间戳用「快照完成后」的时刻：否则 4s 的慢快照会让 ts 落后 4s，
+        # 3s TTL 立刻过期，轮询每次都会重打交易所（永远命中不了缓存）。
+        done_ts = time.time()
+        with self._snapshot_lock:
+            if snap is not None:
+                self._snapshot_cache = snap
+            # 无论成败都更新时间戳：交易所慢/报错时也不让轮询反复重打（防重试风暴），
+            # 失败则返回上一次成功的快照，页面永远有数据可显示。
+            self._snapshot_ts = done_ts
+            if self._snapshot_cache is None:
+                return snap if snap is not None else {}
+            return self._snapshot_cache
 
     def snapshot(self) -> dict:
         try:

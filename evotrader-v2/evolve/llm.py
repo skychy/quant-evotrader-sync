@@ -14,11 +14,81 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
 
 log = logging.getLogger("tradeagent.evolve.llm")
+
+
+# --------------------------------------------------------------------------- #
+# 全局 LLM 熔断器：外部 LLM 失效（401/403）、超时 → 30 分钟冷却，快速返回
+# 走本地规则兜底，绝不阻塞进化引擎主循环与 Web 响应。
+# --------------------------------------------------------------------------- #
+HARD_TIMEOUT_SEC = 8.0          # 单次请求硬超时（秒）
+AUTH_DISABLED_SEC = 1800.0      # 401/403/连续失败熔断冷却（30 分钟）
+FAIL_THRESHOLD = 2
+
+
+class _EvolveCircuitBreaker:
+    def __init__(self, *, clock=time.time):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._auth_disabled_until = 0.0
+        self._consecutive_failures = 0
+        self._last_error = ""
+
+    def allows(self) -> bool:
+        with self._lock:
+            return self._clock() >= self._auth_disabled_until
+
+    def remaining_sec(self) -> int:
+        with self._lock:
+            if self._auth_disabled_until > self._clock():
+                return int(self._auth_disabled_until - self._clock())
+            return 0
+
+    def record_failure(self, error: str = "", *, auth: bool = False) -> None:
+        now = self._clock()
+        with self._lock:
+            self._last_error = str(error)[:300]
+            if auth:
+                self._auth_disabled_until = now + AUTH_DISABLED_SEC
+                self._consecutive_failures = 0
+                log.warning("LLM 密钥失效（401/403），熔断 %d 分钟：%s",
+                            int(AUTH_DISABLED_SEC / 60), self._last_error)
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= FAIL_THRESHOLD:
+                self._auth_disabled_until = now + AUTH_DISABLED_SEC
+                log.warning("LLM 连续 %d 次失败，熔断 %d 分钟：%s",
+                            self._consecutive_failures,
+                            int(AUTH_DISABLED_SEC / 60), self._last_error)
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._auth_disabled_until = 0.0
+            self._consecutive_failures = 0
+            self._last_error = ""
+
+    def unlock(self) -> None:
+        with self._lock:
+            self._auth_disabled_until = 0.0
+            self._consecutive_failures = 0
+            self._last_error = ""
+        log.info("LLM 熔断已手动解锁（新 Key 已保存）")
+
+
+_CIRCUIT = _EvolveCircuitBreaker()
+
+
+def circuit_breaker() -> _EvolveCircuitBreaker:
+    return _CIRCUIT
+
+
+def unlock_circuit() -> None:
+    _CIRCUIT.unlock()
 
 
 class LLMError(RuntimeError):
@@ -60,7 +130,15 @@ class LLMClient:
 
         省 Token：system 消息做前缀缓存归一化（静态指令固定顶部，
         折叠空行），确保上游 Prefix Cache 命中；max_tokens 统一收口。
+
+        熔断保护：401/403/连续失败 → 30 分钟冷却，冷却期快速抛 LLMError
+        （调用方回退纯本地规则），绝不阻塞进化引擎主循环。
         """
+        # 熔断器：冷却期快速失败（调用方走本地兜底）
+        if not _CIRCUIT.allows():
+            raise LLMError(f"LLM 熔断冷却中（剩 {_CIRCUIT.remaining_sec()} 秒），"
+                           "已退回本地规则。保存新 Key 可立即解锁。")
+
         from . import token_guard as TG
         system = TG.build_system(system)
         mt = min(int(max_tokens) or 1200, TG.REASONING_MAX_TOKENS
@@ -78,11 +156,13 @@ class LLMClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         url = self.base_url + "/chat/completions"
         last = ""
+        # 硬超时 8 秒：禁用阻塞式重试（外部 LLM 慢/挂绝不拖慢进化主循环）
+        timeout = min(float(self.timeout_sec or 60.0), HARD_TIMEOUT_SEC)
         for attempt in range(self.retries + 1):
             req = urllib.request.Request(url, data=body, headers=self._headers(),
                                          method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     doc = json.loads(resp.read().decode("utf-8", "replace"))
                 try:
                     content = doc["choices"][0]["message"].get("content") or ""
@@ -90,20 +170,27 @@ class LLMClient:
                     raise LLMError(f"响应结构异常：{str(doc)[:200]}") from exc
                 if not content.strip():
                     raise LLMError("模型返回空内容")
+                _CIRCUIT.record_success()
                 return content
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:300]
                 last = f"HTTP {exc.code}: {detail}"
+                if exc.code in (401, 403):
+                    _CIRCUIT.record_failure(last, auth=True)
+                    raise LLMError(last) from exc
                 if exc.code in (429, 500, 502, 503, 504) and attempt < self.retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
+                _CIRCUIT.record_failure(last)
                 raise LLMError(last) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last = f"网络错误：{exc}"
                 if attempt < self.retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
+                _CIRCUIT.record_failure(last)
                 raise LLMError(last) from exc
+        _CIRCUIT.record_failure(last or "调用失败")
         raise LLMError(last or "调用失败")
 
     def chat_json(self, system: str, user: str, *, max_tokens: int = 1200,

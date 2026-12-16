@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -153,6 +154,101 @@ def api_key(cfg: AIConfig) -> str:
     return (cfg.api_key or "").strip()
 
 
+# --------------------------------------------------------------------------- #
+# 全局 LLM 熔断器（Circuit Breaker）
+# 目标：外部 LLM API 失效（401/403）、欠费、超时或未配置时，100% 不妨碍
+# 网页访问与交易/进化执行。401/403/连续2次超时 → 冷却 30 分钟，冷却期
+# 快速返回 None（走本地规则兜底）。保存新 Key 自动解锁。
+# --------------------------------------------------------------------------- #
+HARD_TIMEOUT_SEC = 8.0          # 单次请求硬超时（秒），禁用阻塞式重试
+AUTH_DISABLED_SEC = 1800.0      # 401/403/连续失败熔断冷却（30 分钟）
+FAIL_THRESHOLD = 2              # 连续失败/超时次数 → 熔断
+
+
+class _AICircuitBreaker:
+    """进程级 AI 熔断状态。线程安全。"""
+
+    def __init__(self, *, clock=time.time):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._auth_disabled_until = 0.0     # 401/403 熔断截止时间戳
+        self._consecutive_timeouts = 0      # 连续超时计数
+        self._last_error = ""
+
+    def _auth_disabled(self) -> bool:
+        with self._lock:
+            return self._clock() < self._auth_disabled_until
+
+    def _timeout_open(self) -> bool:
+        with self._lock:
+            return self._consecutive_timeouts >= FAIL_THRESHOLD
+
+    def allows(self) -> bool:
+        """冷却期内快速拒绝（调用方走本地兜底）。"""
+        return not (self._auth_disabled() or self._timeout_open())
+
+    def remaining_sec(self) -> int:
+        with self._lock:
+            if self._auth_disabled_until > self._clock():
+                return int(self._auth_disabled_until - self._clock())
+            return 0
+
+    def record_failure(self, error: str = "", *, timeout: bool = False,
+                       auth: bool = False) -> None:
+        now = self._clock()
+        with self._lock:
+            self._last_error = str(error)[:300]
+            if auth:
+                # 401/403：密钥失效/权限 → 立即熔断 30 分钟
+                self._auth_disabled_until = now + AUTH_DISABLED_SEC
+                self._consecutive_timeouts = 0
+                log.warning("AI 密钥失效（401/403），熔断 %d 分钟：%s",
+                            int(AUTH_DISABLED_SEC / 60), self._last_error)
+                return
+            if timeout:
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= FAIL_THRESHOLD:
+                    self._auth_disabled_until = now + AUTH_DISABLED_SEC
+                    log.warning("AI 连续 %d 次超时，熔断 %d 分钟：%s",
+                                self._consecutive_timeouts,
+                                int(AUTH_DISABLED_SEC / 60), self._last_error)
+            else:
+                # 非超时非鉴权的瞬时错误（如 5xx/网络闪断）只计数，不立即熔断
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= FAIL_THRESHOLD:
+                    self._auth_disabled_until = now + AUTH_DISABLED_SEC
+                    log.warning("AI 连续 %d 次失败，熔断 %d 分钟：%s",
+                                self._consecutive_timeouts,
+                                int(AUTH_DISABLED_SEC / 60), self._last_error)
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._auth_disabled_until = 0.0
+            self._consecutive_timeouts = 0
+            self._last_error = ""
+
+    def unlock(self) -> None:
+        """保存新 Key 时自动解锁（清除冷却）。"""
+        with self._lock:
+            self._auth_disabled_until = 0.0
+            self._consecutive_timeouts = 0
+            self._last_error = ""
+        log.info("AI 熔断已手动解锁（新 Key 已保存）")
+
+
+# 全局熔断器单例
+_CIRCUIT = _AICircuitBreaker()
+
+
+def circuit_breaker() -> _AICircuitBreaker:
+    return _CIRCUIT
+
+
+def unlock_circuit() -> None:
+    """外部保存新 API Key 时调用，立即清除熔断冷却。"""
+    _CIRCUIT.unlock()
+
+
 def _post_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
     """最小 HTTP 客户端：不引入 requests。
 
@@ -223,6 +319,15 @@ def _chat(cfg: AIConfig, messages: list[dict], *, max_tokens: int | None = None)
             "error": f"没有 API Key（环境变量 {cfg.api_key_env}）。在个人中心的 AI 弹窗里填一次即可。",
         }
 
+    # 熔断器：401/403/连续超时 → 30 分钟冷却，冷却期快速返回（本地规则兜底）
+    if not _CIRCUIT.allows():
+        return {
+            "ok": False, "degraded": True, "text": "",
+            "error": (f"AI 熔断冷却中（剩 {_CIRCUIT.remaining_sec()} 秒），"
+                      f"已退回本地规则。保存新 Key 可立即解锁。"),
+            "circuit_open": True,
+        }
+
     url = base.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
@@ -236,16 +341,41 @@ def _chat(cfg: AIConfig, messages: list[dict], *, max_tokens: int | None = None)
     headers = {"Authorization": f"Bearer {key}"}
 
     t0 = time.time()
+    # 硬超时 8 秒：禁用阻塞式重试，外部 LLM 慢/挂绝不能拖慢网页与交易
+    timeout = min(int(cfg.timeout_sec or DEFAULT_TIMEOUT), HARD_TIMEOUT_SEC)
     try:
-        data = _post_json(url, payload, headers, int(cfg.timeout_sec or DEFAULT_TIMEOUT))
+        data = _post_json(url, payload, headers, timeout)
+    except urllib.error.HTTPError as exc:
+        lat = int((time.time() - t0) * 1000)
+        auth = exc.code in (401, 403)
+        _CIRCUIT.record_failure(f"HTTP {exc.code}", auth=auth)
+        log.warning("AI 调用失败（%s/%s）：HTTP %s（熔断记录）",
+                    res["label"], model, exc.code)
+        return {
+            "ok": False, "degraded": True, "text": "", "latency_ms": lat,
+            "model": model, "provider": cfg.provider,
+            "error": _explain_http_error(exc),
+        }
+    except TimeoutError:
+        lat = int((time.time() - t0) * 1000)
+        _CIRCUIT.record_failure("超时", timeout=True)
+        log.warning("AI 调用超时（%s/%s，%ds），已熔断计数",
+                    res["label"], model, timeout)
+        return {
+            "ok": False, "degraded": True, "text": "", "latency_ms": lat,
+            "model": model, "provider": cfg.provider,
+            "error": f"AI 请求超时（{timeout}s），已退回本地规则",
+        }
     except Exception as exc:  # noqa: BLE001 - 任何失败都降级，不往上抛
         lat = int((time.time() - t0) * 1000)
+        _CIRCUIT.record_failure(str(exc))
         log.warning("AI 调用失败（%s/%s）：%s", res["label"], model, exc)
         return {
             "ok": False, "degraded": True, "text": "", "latency_ms": lat,
             "model": model, "provider": cfg.provider,
             "error": _explain_http_error(exc),
         }
+    _CIRCUIT.record_success()
 
     lat = int((time.time() - t0) * 1000)
     try:

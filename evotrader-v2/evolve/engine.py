@@ -99,6 +99,10 @@ class EvolutionEngine:
         self._llm_client = llm_client
         self._advisor: StrategyAdvisor | None = None
         self._llm_build()
+        # LLM 预取缓存：后台线程提前生成变异候选，主循环读缓存不阻塞。
+        self._llm_prefetch: list[dict] = []
+        self._llm_prefetch_lock = threading.Lock()
+        self._llm_prefetch_ts = 0.0
 
         self._console_client = console_client
         if self._console_client is None:
@@ -119,6 +123,31 @@ class EvolutionEngine:
         self._restore()
 
     # ---------- LLM ----------
+    def _llm_prefetch_async(self, scored_top: list[dict], n: int) -> None:
+        """后台线程预取 LLM 变异候选（不阻塞 GA 主循环）。
+
+        即使外部 LLM 卡死/401，该 daemon 线程自行结束；主循环读不到缓存
+        就回退随机算子，遗传算法照常推进。
+        """
+        def _run() -> None:
+            try:
+                cands = self._advisor.propose_mutations(scored_top, n) if self._advisor else []
+            except Exception as exc:  # noqa: BLE001 - LLM 故障回退随机
+                log.warning("LLM 预取失败（回退随机算子）：%s", exc)
+                cands = []
+            with self._llm_prefetch_lock:
+                self._llm_prefetch = cands
+                self._llm_prefetch_ts = time.time()
+
+        threading.Thread(target=_run, name="llm-prefetch", daemon=True).start()
+
+    def _llm_take_prefetched(self) -> list[dict]:
+        """主循环取预取候选（若有），无则返回空（用随机算子）。"""
+        with self._llm_prefetch_lock:
+            out = list(self._llm_prefetch)
+            self._llm_prefetch = []
+        return out
+
     def _llm_build(self) -> None:
         """构建 LLM 客户端。个人中心改了配置会自动重建（见 _llm_refresh）。
 
@@ -614,20 +643,25 @@ class EvolutionEngine:
             llm_quota = max(0, min(int(self.cfg.llm.generate_per_round),
                                    int(size * max(0.0, ev.llm_rate))))
             if llm_quota:
-                try:
-                    llm_candidates = self._advisor.propose_mutations(
-                        [x for x in scored[:3]], llm_quota)
+                # Zero-LLM-on-Read：LLM 变异候选走后台预取，主循环读缓存
+                # 不阻塞。缓存有就用，没有（外部 LLM 卡死/401/还在算）就
+                # 回退随机算子，遗传算法照常推进。
+                llm_candidates = self._llm_take_prefetched()
+                if not llm_candidates:
+                    self._llm_prefetch_async([x for x in scored[:3]], llm_quota)
                     self._emit(
                         "llm", generation=self.generation + 1,
                         provider=self._llm_provider_label(),
-                        ok=bool(llm_candidates), candidates=len(llm_candidates),
-                        error=(self._advisor.last_error if self._advisor else "")[:200])
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("LLM 顾问异常（回退随机算子）：%s", exc)
-                    self._emit("llm", generation=self.generation + 1,
-                               provider=self._llm_provider_label(),
-                               ok=False, candidates=0, error=str(exc)[:200])
-                    llm_candidates = []
+                        ok=False, candidates=0, pending=True,
+                        error="LLM 预取中（未阻塞，本轮用随机算子）",
+                    )
+                else:
+                    self._emit(
+                        "llm", generation=self.generation + 1,
+                        provider=self._llm_provider_label(),
+                        ok=True, candidates=len(llm_candidates),
+                        error=(self._advisor.last_error if self._advisor else "")[:200],
+                    )
 
         # LLM 调用后检查停止：不再做随机变异/交叉，直接结束本轮。
         if self._stop.is_set():

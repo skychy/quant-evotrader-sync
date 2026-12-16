@@ -951,8 +951,20 @@ class CcxtBroker(Broker):
         return self._call(self.ex.fetch_ohlcv, symbol, timeframe, None, limit)
 
     def mark_price(self, symbol: str) -> float:
+        # 1 秒短缓存：/api/state 对每个持仓调一次，避免并发轮询反复打交易所
+        key = str(symbol)
+        now = time.time()
+        cached = getattr(self, "_mark_price_cache", None)
+        if cached is None:
+            cached = {}
+            self._mark_price_cache = cached
+        rec = cached.get(key)
+        if rec and now - rec[0] < 1.0:
+            return rec[1]
         t = self._call(self.ex.fetch_ticker, symbol)
-        return float(t["last"])
+        px = float(t["last"])
+        cached[key] = (now, px)
+        return px
 
     def fetch_ticker(self, symbol: str) -> dict | None:
         """取盘口（买一/卖一），用于点差保护。拿不到返回 None（不误拦）。"""

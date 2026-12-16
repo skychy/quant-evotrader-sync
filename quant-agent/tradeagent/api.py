@@ -151,6 +151,37 @@ def _slot_cfgs(engine: Engine) -> list[SlotCfg]:
     return out
 
 
+# 后台 AI 复核执行器：daemon 线程池，卡死也不拖慢网页/交易
+_AI_REVIEW_THREADS: list[threading.Thread] = []
+_AI_REVIEW_MAX = 3
+_AI_REVIEW_LOCK = threading.Lock()
+
+
+def _submit_ai_review_async(engine: Engine, scores: list, regimes: dict,
+                            result: dict) -> None:
+    """把 AI 复核放入后台守护线程执行（Zero-LLM-on-Read）。
+
+    打分接口立即返回规则结果（ai_review 置 pending 占位）；外部 LLM
+    卡死/401 时该 daemon 线程自行结束，绝不阻塞打分响应与网页。
+    完成后通过 engine.set_ai_review_async 回写快照，供 GET /api/scoring 轮询。
+    """
+    def _run() -> None:
+        try:
+            review = engine.review_scores_ai(scores, regimes)
+            engine.set_ai_review_async(review)
+        except Exception:  # noqa: BLE001 - AI 复核失败只记日志，不影响任何链路
+            log.exception("后台 AI 复核失败（已降级为纯规则）")
+
+    with _AI_REVIEW_LOCK:
+        _AI_REVIEW_THREADS[:] = [t for t in _AI_REVIEW_THREADS if t.is_alive()]
+        if len(_AI_REVIEW_THREADS) >= _AI_REVIEW_MAX:
+            log.warning("后台 AI 复核并发已达上限，跳过本次")
+            return
+        t = threading.Thread(target=_run, name="ai-review-bg", daemon=True)
+        _AI_REVIEW_THREADS.append(t)
+        t.start()
+
+
 def _run_scoring(engine: Engine, cfg: Config, body: dict) -> dict:
     """策略打分主流程：取数 → 逐组合打分 → 生成推荐。
 
@@ -402,16 +433,19 @@ def _run_scoring(engine: Engine, cfg: Config, body: dict) -> dict:
     # AI 复核是**旁路**：拿规则打分的结果去问模型，只出意见，不改分数。
     # 失败/未启用一律降级，绝不让它把整次打分带崩 —— 这是硬要求。
     # body.ai 显式 false 可以临时跳过（调试规则打分时不必等模型）。
+    # Zero-LLM-on-Read：AI 复核放入后台守护线程，即使外部 LLM 卡死/401，
+    # 也绝不阻塞打分接口返回（网页秒开）。
     want_ai = body.get("ai")
     if want_ai is not False:
+        payload["ai_review"] = {
+            "ok": False, "degraded": True, "review": None,
+            "pending": True,
+            "error": "AI 复核后台进行中（已返回规则打分，不阻塞）",
+        }
         try:
-            payload["ai_review"] = engine.review_scores_ai(payload["scores"], regimes)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("AI 复核失败（已降级）")
-            payload["ai_review"] = {
-                "ok": False, "degraded": True, "review": None,
-                "error": f"AI 复核失败：{exc}",
-            }
+            _submit_ai_review_async(engine, payload["scores"], regimes, payload)
+        except Exception:  # noqa: BLE001 - 后台提交失败只记日志
+            log.exception("AI 复核后台提交失败（已降级）")
 
     return payload
 
@@ -567,7 +601,8 @@ def make_handler(engine: Engine, cfg: Config):
                                      "url": _evo_url})
                     return
                 if path == "/api/state":
-                    self._send(200, engine.snapshot())
+                    # 带 3s 短缓存：页面 3 秒轮询不重复打交易所，秒开
+                    self._send(200, engine.snapshot_cached(ttl=3.0))
                     return
                 if path == "/api/pnl":
                     # 轻量盈亏接口，页面 3 秒刷一次。别合并进 /api/profile：
