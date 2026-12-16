@@ -124,6 +124,19 @@ def plan_entry(
     notional = qty * entry
     margin = notional / leverage
 
+    # ── 以损定仓（risk-based sizing）：名义额钳位阶梯作战上限 ──
+    # 公式 notional = min(equity * risk_pct / stop_pct, ladder_cap) 在
+    # 上面 qty = risk_amount / stop_dist 已天然成立；这里再钳位一次阶梯上限，
+    # 保证「每笔止损的绝对亏损」= equity * pct，高度一致且可控。
+    ladder_cap = getattr(cfg, "risk_based_notional_cap", None)
+    if ladder_cap:
+        ladder_cap = float(ladder_cap)
+        if ladder_cap > 0 and notional > ladder_cap + 1e-9:
+            scale = ladder_cap / notional
+            qty *= scale
+            notional = ladder_cap
+            margin = notional / leverage
+
     cap = equity * cfg.max_margin_pct
     if margin_budget is not None:
         cap = min(cap, max(0.0, margin_budget))

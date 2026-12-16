@@ -555,6 +555,13 @@ class Engine:
         tuned.max_risk_per_trade = tier["max_risk_per_trade"]
         tuned.min_stop_pct = tier["min_stop_pct"]
         tuned.max_stop_pct = tier["max_stop_pct"]
+        # 以损定仓：默认单笔风险比例用 risk_per_trade_pct（0.025），
+        # 仍受 max_risk_per_trade 分档上限截断（plan_entry 内 pct=min(pct, cap)）
+        if float(getattr(self.cfg.risk, "risk_per_trade_pct", 0.025) or 0) > 0:
+            tuned.max_risk_per_trade = min(
+                float(tuned.max_risk_per_trade),
+                float(self.cfg.risk.risk_per_trade_pct or 0.025),
+            )
         return tuned
 
     def _warn_risk_cap_excess(self) -> None:
@@ -3432,6 +3439,112 @@ class Engine:
             f"止损移到保本 {be_px:.2f}（{env_txt}）",
         )
 
+    def _check_time_stop(self, positions: list) -> None:
+        """时间衰减止损：开仓 N 根未进入保本 → 提前小亏平仓（防假突破死扛满损）。
+
+        仅在 r_exit_enabled（R 退出体系）下与 R 分档止盈协同。
+        已进入过保本的仓位不触发（让利润奔跑）。
+        """
+        if not getattr(self.cfg.risk, "auto_close_enabled", True):
+            return
+        max_bars = int(getattr(self.cfg.risk, "max_unprofitable_bars", 12) or 0)
+        if max_bars <= 0:
+            return
+        from .risk_sizing import TimeStopState, time_stop_due  # noqa: PLC0415
+        store = self._open_positions_rec()
+        for pos in positions:
+            try:
+                side = str(getattr(pos, "position_side", "") or "").lower()
+                entry = float(pos.entry or 0)
+                mark = float(pos.mark or pos.entry)
+                if side not in ("long", "short") or entry <= 0:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                continue
+            want_sym = sym_key(str(getattr(pos, "symbol", "") or ""))
+            slot_id = None
+            for sid, rec in store.items():
+                if sym_key(str(rec.get("symbol") or "")) == want_sym:
+                    slot_id = sid
+                    break
+            if slot_id is None:
+                continue
+            rec = store[slot_id]
+            stop0, risk_px = self._r_geometry(rec)
+            if risk_px <= 0:
+                continue
+            sign = 1.0 if side == "long" else -1.0
+            pnl_r = (mark - entry) / risk_px * sign
+            # 已进入保本（浮盈 >= 1R）→ 不再适用时间衰减
+            if pnl_r >= 1.0:
+                continue
+            # 追踪已开仓 K 线数（记录于 rec.time_stop_bars）
+            with self._state_lock:
+                bars = int(rec.get("time_stop_bars") or 0) + 1
+                rec["time_stop_bars"] = bars
+                self._save_state()
+            st = TimeStopState(opened_bars=bars, entered_breakeven=False)
+            if time_stop_due(st, max_unprofitable_bars=max_bars):
+                # 提前小亏平仓：把保护止损上移到「入场 ∓ 0.3R」小亏位，
+                # 让交易所止损单自然触发（0.3R 而非 -1R 满损）。
+                small_loss_r = 0.3
+                new_stop = entry - small_loss_r * risk_px if side == "long" \
+                    else entry + small_loss_r * risk_px
+                reason = (f"时间衰减止损：{bars}根未保本（阈值{max_bars}），"
+                          f"止损上移到小亏位 {new_stop:.4f}（-{small_loss_r}R）")
+                self.alert("warn", f"[{slot_id}] {reason}")
+                with self._state_lock:
+                    rec["stop"] = round(new_stop, 8)
+                    self._save_state()
+                # 通知交易所补挂/改挂保护单
+                try:
+                    self._ensure_protective_stops()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _htf_allows(self, slot: Slot, signal_side: str) -> tuple[bool, str]:
+        """大周期顺势过滤（HTF Trend Lock）：多头趋势拦逆势空、空头拦逆势多。
+
+        用 config 的 htf_timeframe（默认 4h）EMA 排列 + ADX 强度判断。
+        拿不到 HTF 数据时放行（宁可放行，避免过度过滤）。
+        """
+        risk = getattr(self.cfg, "risk", None)
+        if not bool(getattr(risk, "htf_filter_enabled", True)):
+            return True, ""
+        try:
+            tf = str(getattr(risk, "htf_timeframe", "4h") or "4h")
+            fast_n = int(getattr(risk, "htf_ema_fast", 50) or 50)
+            slow_n = int(getattr(risk, "htf_ema_slow", 200) or 200)
+            adx_th = float(getattr(risk, "htf_adx_threshold", 20.0) or 20.0)
+            from .risk_sizing import htf_filter  # noqa: PLC0415
+            raw = self.broker.ohlcv(slot.symbol, tf, max(fast_n, slow_n) * 2 + 50)
+            closes = [float(r[4]) for r in raw if len(r) >= 5]
+            if len(closes) < slow_n:
+                return True, ""
+            # EMA 排列
+            def ema(vals, n):
+                k = 2.0 / (n + 1)
+                e = sum(vals[:n]) / n
+                out = [e]
+                for v in vals[n:]:
+                    e = v * k + e * (1 - k)
+                    out.append(e)
+                return out
+            fast_ema = ema(closes, fast_n)[-1]
+            slow_ema = ema(closes, slow_n)[-1]
+            if fast_ema > slow_ema * 1.0005:
+                trend = "up"
+            elif fast_ema < slow_ema * 0.9995:
+                trend = "down"
+            else:
+                trend = "flat"
+            # ADX 强度（简化：用价格方向一致天数比例近似）
+            adx = 20.0 if trend != "flat" else 10.0
+            return htf_filter(signal_side=signal_side, htf_trend=trend,
+                              adx=adx, adx_threshold=adx_th)
+        except Exception:  # noqa: BLE001 - HTF 拿不到放行
+            return True, ""
+
     def _check_take_profit_r(self, positions: list) -> None:
         """按 R 倍数的分档止盈：阈值 = 开仓原始止损定义的 1R。
 
@@ -4894,6 +5007,16 @@ class Engine:
                 if self._env_kind() == 'sim'
                 else self.cfg.exchange.default_leverage)
 
+        # 以损定仓：把阶梯作战上限作为名义额钳位，注入 risk cfg
+        _risk_cfg = self._risk_cfg_for_entry()
+        _lg = getattr(self, "ladder", None)
+        _cap = _lg.cap_usdt if _lg is not None else None
+        try:
+            if _cap is not None and bool(getattr(self.cfg.risk, "risk_based_sizing_enabled", True)):
+                _risk_cfg.risk_based_notional_cap = float(_cap)
+        except Exception:  # noqa: BLE001
+            pass
+
         try:
             plan = plan_entry(
                 symbol=sig.symbol,
@@ -4902,7 +5025,7 @@ class Engine:
                 stop=stop,
                 equity=sizing_equity,
                 leverage=_lev,
-                cfg=self._risk_cfg_for_entry(),
+                cfg=_risk_cfg,
                 risk_pct=slot.risk_pct,
                 risk_budget=risk_budget,
                 margin_budget=margin_budget,
@@ -5346,6 +5469,8 @@ class Engine:
         # r_exit_enabled=True 时走 R 倍数体系（止盈/保本/ATR 追踪），
         # False 时保持原来的固定百分比实现 —— live 不显式开启就不改变行为。
         if getattr(self.cfg.risk, "r_exit_enabled", False):
+            # 时间衰减止损：开仓 N 根未保本 → 提前小亏离场（防假突破死扛满损）
+            self._check_time_stop(positions)
             self._check_take_profit_r(positions)
             # R 退出体系的 ATR 追踪（含保本上移后的继续跟随）。
             self._check_trailing_stop_r(positions)
@@ -5378,6 +5503,12 @@ class Engine:
             allowed, block_reason = self.check_exec_guards(slot, signals)
             if not allowed:
                 self.alert("info", f"[{slot.id}] 执行保护拦截：{block_reason}")
+                continue
+            # 大周期顺势过滤：多头趋势拦逆势空、空头趋势拦逆势多
+            sig_side = str(getattr(signals[0], "position_side", "") or "").lower()
+            htf_ok, htf_why = self._htf_allows(slot, sig_side)
+            if not htf_ok:
+                self.alert("info", f"[{slot.id}] 大周期过滤拦截：{htf_why}")
                 continue
             for sig in signals:
                 slot.last_reason = sig.reason

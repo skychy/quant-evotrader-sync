@@ -40,6 +40,10 @@ EXIT_LIMITS = {
     "tp_pct": (0.0, 0.30),            # 止盈 0（关闭）~ 30%
     "trail_pct": (0.0, 0.05),         # 追踪止损 0（关闭）~ 5%
     "max_hold_bars": (8, 500),
+    # 「亏大赢小」退出基因：保本激活 R / 1.5R 平仓比例 / 吊灯 ATR 倍数
+    "be_at_r": (0.5, 1.5),            # 浮盈达 N 个 R 后上移保本
+    "partial_close_r": (0.0, 0.6),    # 1.5R 时平掉该比例仓位（0=不平，纯追踪）
+    "chandelier_atr": (1.0, 3.0),     # 剩余仓位的 ATR 吊灯追踪倍数
 }
 RISK_LIMITS = {"risk_pct": (0.002, 0.05)}
 
@@ -112,7 +116,8 @@ def normalize(gene: Any) -> tuple[dict, list[str]]:
     exit_cfg: dict[str, float | int] = {}
     for key, (lo, hi) in EXIT_LIMITS.items():
         default = {"sl_pct": 0.015, "tp_pct": 0.04, "trail_pct": 0.0,
-                   "max_hold_bars": 96}[key]
+                   "max_hold_bars": 96, "be_at_r": 1.0, "partial_close_r": 0.5,
+                   "chandelier_atr": 2.0}[key]
         try:
             val = _clip_num(exit_raw.get(key, default), lo, hi, key == "max_hold_bars")
         except (TypeError, ValueError):

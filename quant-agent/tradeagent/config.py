@@ -101,6 +101,21 @@ class RiskCfg:
     # 单策略累计净亏损（USDT）达到该值 → 暂停该槽位；0 = 不启用
     strategy_loss_usdt_limit: float = 15.0
 
+    # ── 「亏大赢小」专项风控 ──
+    # 以损定仓：单笔最大亏损占权益比例（名义额 = equity * risk_pct / stop_pct）
+    risk_based_sizing_enabled: bool = True
+    risk_per_trade_pct: float = 0.025
+    # 以损定仓的名义额上限（阶梯作战上限注入；None=不额外钳位）
+    risk_based_notional_cap: float | None = None
+    # 时间衰减止损：开仓 N 根 K 线未进入保本 → 提前小亏平仓（0 = 关闭）
+    max_unprofitable_bars: int = 12
+    # 大周期顺势过滤（HTF Trend Lock）：EMA 排列 + ADX 强度
+    htf_filter_enabled: bool = True
+    htf_timeframe: str = "4h"
+    htf_ema_fast: int = 50
+    htf_ema_slow: int = 200
+    htf_adx_threshold: float = 20.0
+
     # 利润锁定：赚够目标利润就把本金划回现货/理财，只用盈利部分继续跑
     profit_lock_enabled: bool = False      # 默认关闭，避免影响现有用户
     profit_lock_principal: float = 50.0    # 初始本金（USDT）

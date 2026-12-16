@@ -295,6 +295,8 @@ def summarize(segments: list[SegmentResult]) -> dict:
         "avg_hold_bars": round(avg_hold, 1),
         "avg_win": round(sum(t.pnl for t in wins) / len(wins), 3) if wins else 0.0,
         "avg_loss": round(sum(t.pnl for t in losses) / len(losses), 3) if losses else 0.0,
+        # 最大单笔亏损（绝对值），用于「单笔亏损 <= 总回撤 30%」硬红线
+        "max_single_loss": round(min(t.pnl for t in losses), 3) if losses else 0.0,
         "recent_trades": [t.as_dict() for t in trades[-40:]],
     }
 
@@ -327,10 +329,20 @@ class FitnessCfg:
     win_weight: float = 0.15      # 每 1% 胜率加多少分
     return_weight: float = 1.0    # 每 1% 平均收益加多少分
     trade_deficit_penalty: float = 20.0  # 交易数不足时的重罚分
+    # ── 「亏大赢小」硬红线 ──
+    min_payoff_ratio: float = 1.6    # 平均盈亏比（|avg_win/avg_loss|）下限
+    min_expectancy: float = 0.25     # 单笔数学期望下限
+    max_single_loss_dd_ratio: float = 0.30  # 最大单笔亏损 / 总回撤 上限
 
 
 def fitness(metrics: dict, cfg: FitnessCfg | None = None) -> float:
-    """综合得分。交易数不足会被重罚，避免「一笔运气单」霸榜。"""
+    """综合得分。交易数不足会被重罚，避免「一笔运气单」霸榜。
+
+    「亏大赢小」硬红线（不满足直接判 0 分/淘汰）：
+      1. 平均盈亏比 Payoff = |avg_win / avg_loss| >= 1.6
+      2. 单笔数学期望 Expectancy = wr*avg_win + (1-wr)*avg_loss >= 0.25
+      3. 最大单笔亏损 <= 总回撤的 30%（严禁抗单基因入选）
+    """
     cfg = cfg or FitnessCfg()
     score = (metrics["avg_return_pct"] * cfg.return_weight
              + metrics["win_rate_pct"] * cfg.win_weight
@@ -338,4 +350,31 @@ def fitness(metrics: dict, cfg: FitnessCfg | None = None) -> float:
     if metrics["trades"] < cfg.min_trades:
         deficit = (cfg.min_trades - metrics["trades"]) / max(cfg.min_trades, 1)
         score -= cfg.trade_deficit_penalty * deficit
+
+    # ── 「亏大赢小」硬红线 ──
+    # 仅在 metrics 带真实盈亏数据时生效（无 avg_win/avg_loss 的旧格式 metrics 不拦）。
+    avg_win = float(metrics.get("avg_win") or 0)
+    avg_loss = float(metrics.get("avg_loss") or 0)
+    has_pnl = avg_win > 0 or avg_loss < 0
+    if has_pnl:
+        # 红线 1：平均盈亏比 Payoff = |avg_win / avg_loss| >= 1.6
+        payoff = abs(avg_win / avg_loss) if avg_loss < 0 else (
+            float("inf") if avg_win > 0 else 0.0)
+        if payoff < cfg.min_payoff_ratio:
+            return 0.0
+
+        # 红线 2：单笔数学期望 >= 0.25
+        wr = float(metrics.get("win_rate_pct") or 0) / 100.0
+        expectancy = wr * avg_win + (1 - wr) * avg_loss
+        if expectancy < cfg.min_expectancy:
+            return 0.0
+
+    # 红线 3：最大单笔亏损 <= 总回撤的 30%（严禁抗单基因入选）。
+    # 只有 metrics 显式提供 max_single_loss 才判（缺失不误杀旧格式）。
+    max_loss = float(metrics.get("max_single_loss") or 0)
+    max_dd = float(metrics.get("max_dd_pct") or 0)
+    if max_loss < 0 and max_dd > 0:
+        if abs(max_loss) > cfg.max_single_loss_dd_ratio * max_dd:
+            return 0.0
+
     return round(score, 3)
