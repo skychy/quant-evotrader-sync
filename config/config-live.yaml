@@ -3,7 +3,7 @@ exchange:
   market_type: swap
   symbol: BTC/USDT:USDT
   sandbox: false
-  default_leverage: 5
+  default_leverage: 10
   default_leverage_sim: 400
   api_key_env: EX_API_KEY
   api_secret_env: EX_API_SECRET
@@ -30,16 +30,17 @@ exchange:
     - 18.238.96.116
 risk:
   profit_notify_fee_multiple: 27.0
-  max_leverage: 5
+  max_leverage: 10
   sim_risk_bypass: true
   max_risk_per_trade: 0.02
   max_margin_pct: 0.25
   max_daily_drawdown: 0.06
   # ── 底层硬风控（HardRiskGuard，挂在 broker 发单唯一入口，绕不过）──
-  # 实盘单笔最大名义本金：严格 50 USDT。超过直接拒绝下单，与策略/AI 无关。
-  max_notional_usdt: 50.0
-  # 日内最大亏损金额（USDT），与比例取先到者；0=只看比例
-  max_daily_drawdown_usdt: 0.0
+  # 单笔最大名义本金 = 作战上限 × 杠杆 = 50U × 10x = 500U。
+  # 阶梯扩容时由 engine._refresh_guard 自动同步放大（100U→1000U…）。
+  max_notional_usdt: 500.0
+  # 日内最大亏损金额（USDT）：总亏损红线锁死 50U，绝不伤及大资金。
+  max_daily_drawdown_usdt: 50.0
   # 总开关：False 时不挂载护栏（仅联调/排障用，实盘勿关）
   hard_risk_enabled: true
   max_open_positions: 10
@@ -90,6 +91,16 @@ live:
   max_notional_usdt: 50.0         # 单笔最大名义本金硬上限：50 USDT
   risk_per_trade_usdt: 0.0        # 0=沿用 notional_usdt 固定名义额
   leverage: 5
+# ── 50U 棘轮滚雪球阶梯（仅实盘生效；模拟盘 ladder.enabled=false 完全跳过）──
+# 触发：空仓 且 权益 ≥ 当前作战上限 + step_usdt
+#   奇数轮（第1,3,5…次）：把 step_usdt 划到 to_account 保本抽水，作战上限不变
+#   偶数轮（第2,4,6…次）：不划转，作战上限 += step_usdt，并同步放大硬风控名义额上限
+ladder:
+  enabled: true
+  base_cap_usdt: 50.0      # 初始作战本金上限
+  step_usdt: 50.0          # 每轮利润步长
+  to_account: FUNDING      # 划转目标：资金账户（保本隔离）
+  fee_buffer_pct: 0.05     # 名义额上限 = cap × 杠杆 × (1 - 5%)
 portfolio:
   default_slot_risk: 0.01
   max_total_risk: 0.04

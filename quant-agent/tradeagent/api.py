@@ -645,6 +645,11 @@ def make_handler(engine: Engine, cfg: Config):
                 if path == "/api/profit-lock":
                     self._send(200, engine.profit_lock())
                     return
+                if path == "/api/ladder":
+                    # 棘轮阶梯 + 自适应校准的实时状态：
+                    # 作战上限 / 有效杠杆 / 单笔名义额上限 / 下一轮触发点。
+                    self._send(200, engine.ladder_status())
+                    return
                 if path == "/api/scoring":
                     # 最近一次打分快照。策略库卡片靠它显示分数，
                     # 页面一打开就能看到上次的结果，不用重跑 30 秒。

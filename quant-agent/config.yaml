@@ -13,7 +13,7 @@ exchange:
   market_type: swap
   symbol: BTC/USDT:USDT
   sandbox: true             # 先在模拟盘跑通
-  default_leverage: 5
+  default_leverage: 10
   api_key_env: EX_API_KEY
   api_secret_env: EX_API_SECRET
   passphrase_env: EX_PASSPHRASE
@@ -60,7 +60,7 @@ exchange:
 
 # 风控是硬编码上限，这里的值只能更小不能更大
 risk:
-  max_leverage: 5
+  max_leverage: 10
   max_risk_per_trade: 0.02      # 单笔最多亏 2% 总权益
   max_margin_pct: 0.25          # 单仓保证金不超过 25% 权益
   max_daily_drawdown: 0.06      # 日回撤 6% 熔断停开仓（组合级，一熔全停）
@@ -72,12 +72,12 @@ risk:
   protection_stop_pct: 0.02
   signal_cooldown_sec: 300      # 同方向信号冷却，防止损后立刻反手
   # ── 底层硬风控（HardRiskGuard，挂在 broker 发单唯一入口，绕不过）──
-  # max_notional_usdt：单笔最大名义本金。超过直接拒绝下单，与策略/AI 无关。
-  #   实盘口径：严格限制 50 USDT；模拟盘设 0（不限制）。
-  max_notional_usdt: 50.0
-  # max_daily_drawdown_usdt：日内最大亏损金额（USDT），与比例取先到者。
-  #   0 = 只看比例。设了金额后，小账户也能在绝对亏损上兜底。
-  max_daily_drawdown_usdt: 0.0
+  # max_notional_usdt：单笔最大名义本金。与阶梯联动时由 engine 自动放大
+  #   （作战上限 × 杠杆），此处 500 = 50U 初始作战 × 10x，扩容后自动升为 1000U。
+  max_notional_usdt: 500.0
+  # max_daily_drawdown_usdt：日内最大亏损金额（USDT）—— 总亏损红线锁死 50U，
+  #   绝不伤及大资金。与比例取先到者。
+  max_daily_drawdown_usdt: 50.0
   # hard_risk_enabled：总开关。False 时不挂载护栏（仅联调/排障用，实盘勿关）。
   hard_risk_enabled: true
 
@@ -125,6 +125,19 @@ portfolio:
   max_total_risk: 0.04          # 全部槽位同时在险金额合计 ≤ 权益 4%
   max_gross_margin_pct: 0.60    # 全部仓位保证金合计 ≤ 权益 60%
   max_slots: 4                  # 同时运行的槽位数上限
+
+# ── 50U 棘轮滚雪球阶梯（仅实盘生效；模拟盘自动跳过）──
+# 触发：空仓 且 权益 ≥ 当前作战上限 + step_usdt
+#   奇数轮（第 1,3,5…次）：把 step_usdt 划到 to_account 保本抽水，作战上限不变
+#   偶数轮（第 2,4,6…次）：不划转，作战上限 += step_usdt，
+#                          并自动放大硬风控名义额上限 = 作战上限 × 杠杆
+# 初始 50U × 10x = 500U 名义额；扩容到 100U 后自动升为 1000U。
+ladder:
+  enabled: true
+  base_cap_usdt: 50.0          # 初始作战本金上限（总亏损红线锁死在这）
+  step_usdt: 50.0              # 每轮利润步长
+  to_account: FUNDING          # 划转目标：资金账户（保本隔离）
+  fee_buffer_pct: 0.05         # 自适应钳位预留 5% 手续费缓冲（475U）
 
 # 多策略并行：一个账户，一条趋势 + 一条回归，各跑各的，互不干扰。
 # 铁律：不同槽位禁止同一标的（单向持仓模式下会互相平掉对方仓位）。

@@ -64,6 +64,12 @@ risk:
   exit_slippage_bps: 1.0
   master_switch: true
   auto_close_enabled: true
+# 模拟盘完全跳过阶梯（无限制，方便充分测试不同仓位与策略进化）
+ladder:
+  enabled: false
+  base_cap_usdt: 50.0
+  step_usdt: 50.0
+  to_account: FUNDING
 runtime:
   poll_interval_sec: 3
   bar_timeframe: 1m

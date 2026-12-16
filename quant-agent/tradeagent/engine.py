@@ -30,7 +30,9 @@ from pathlib import Path
 from typing import Any
 
 from . import ai as ai_mod  # noqa: E402
+from . import adaptive as adaptive_mod  # noqa: E402
 from . import hardrisk  # noqa: E402
+from . import ladder as ladder_mod  # noqa: E402
 from . import keystore  # noqa: E402
 from . import news as news_mod  # noqa: E402
 from . import qqbot as qq_mod  # noqa: E402
@@ -248,6 +250,12 @@ class Engine:
         self.broker = broker
         self.state_path = Path(cfg.runtime.state_file)
         self.heartbeat_path = Path(cfg.runtime.heartbeat_file)
+        # 棘轮阶梯护栏：__init__ 时建一次，_rebuild_broker 时按环境重建。
+        # 仅实盘 + ladder.enabled 才有实例（模拟盘为 None，完全跳过限制）。
+        self.ladder = self._build_ladder()
+        # 状态文件里可能已扩容（cap=100），重启后必须把 guard 上限同步过来，
+        # 否则仍按配置里的初始 500U 拦单 —— 扩出来的额度用不上。
+        self._sync_guard_to_ladder()
         # state 全局锁：tick 线程每 tick 都会 json.dumps(state) 落盘，API / QQ
         # 线程同时会改配置、持仓账本、告警序号。没有这把锁的实测后果是
         # "dictionary changed size during iteration"：状态写不进去，重启后引擎
@@ -553,6 +561,108 @@ class Engine:
         except Exception as exc:  # noqa: BLE001 - 自检失败不能挡住启动
             log.warning("槽位风险上限自检失败：%s", exc)
 
+    # ------------------------------------------------- 棘轮阶梯 / 自适应校准
+    def _build_ladder(self, env: str | None = None):
+        """构建棘轮阶梯护栏。**仅实盘 + ladder.enabled** 才返回实例。
+
+        模拟盘（env=sim）一律返回 None —— 阶梯是资金保护机制，
+        沙盒里没有任何意义，跳过才能充分测试不同仓位与策略进化。
+        """
+        cfg = getattr(self.cfg, "ladder", None)
+        env = env or self._env_kind()
+        if cfg is None or not bool(getattr(cfg, "enabled", False)) or env != "live":
+            return None
+        state = None
+        if self.state_path is not None:
+            state = self.state_path.parent / f"ladder_state_{env}.json"
+        lev = int(getattr(self.cfg.exchange, "default_leverage", 10) or 10)
+        lg = ladder_mod.LadderGuard(
+            cfg, state_path=state, leverage=lev,
+            notifier=lambda text: self.alert("info", text),
+        )
+        log.info("棘轮阶梯已启用：第 %d 轮，作战上限 %.2fU，杠杆 %dx",
+                 lg.rounds, lg.cap_usdt, lev)
+        return lg
+
+    def _sync_guard_to_ladder(self) -> None:
+        """把「作战上限 × 杠杆」同步到硬风控的单笔名义额上限。
+
+        阶梯扩容（cap 50→100）后，若不同步，硬风控仍按 500U 拦单，
+        扩出来的 1000U 名义额永远用不上 —— 扩容等于没生效。
+
+        注意用 ``hard_notional_cap()``（cap×杠杆，**不含**手续费缓冲）：
+        50U×10x = 500U；自适应钳位另用带 5% 缓冲的 475U，两者分工明确。
+        """
+        guard = getattr(self.broker, "risk_guard", None)
+        lg = getattr(self, "ladder", None)
+        if guard is None or lg is None:
+            return
+        cap = lg.hard_notional_cap()
+        if cap <= 0:
+            return
+        guard.max_notional_usdt = cap
+        log.info("硬风控名义额上限已同步为 %.2f USDT（作战上限 %.2fU × %dx）；"
+                 "自适应钳位目标 %.2f USDT（预留 %.0f%% 手续费）",
+                 cap, lg.cap_usdt, lg.leverage,
+                 lg.notional_cap(), lg.fee_buffer * 100)
+
+    def _ladder_sizing_equity(self, equity: float) -> float:
+        """开仓规划用的权益口径：阶梯启用时以作战上限封顶。"""
+        lg = getattr(self, "ladder", None)
+        if lg is None:
+            return float(equity)
+        return lg.sizing_equity(equity)
+
+    def _ladder_view(self) -> dict:
+        """阶梯的紧凑视图（嵌在 slot_dict 里给页面用）。"""
+        lg = getattr(self, "ladder", None)
+        if lg is None:
+            return {"enabled": False, "cap_usdt": None, "rounds": 0}
+        return {
+            "enabled": True,
+            "rounds": lg.rounds,
+            "cap_usdt": round(lg.cap_usdt, 2),
+            "notional_cap_usdt": round(lg.notional_cap(), 2),
+            "leverage": lg.leverage,
+            "transferred_usdt": round(lg.status().get("transferred_usdt", 0.0), 2),
+            "next_trigger_equity": round(lg.next_trigger_equity(), 2),
+            "locked": bool(lg.status().get("locked")),
+        }
+
+    def ladder_status(self) -> dict:
+        """阶梯 + 自适应的完整状态（供 /api/ladder 与管理页面）。"""
+        lg = getattr(self, "ladder", None)
+        out = {
+            "ok": True,
+            "env": self._env_kind(),
+            "strategy_enabled": bool(self.strategy_enabled),
+            "dry_run": bool(self.cfg.runtime.dry_run),
+            "adaptive_sizing_default": bool(
+                getattr(self.cfg.strategy, "adaptive_sizing", True)),
+            "max_leverage": int(getattr(self.cfg.risk, "max_leverage", 0) or 0),
+            "effective_leverage": int(
+                getattr(self.cfg.exchange, "default_leverage_sim"
+                        if self._env_kind() == "sim" else "default_leverage", 0) or 0),
+        }
+        guard = getattr(self.broker, "risk_guard", None)
+        out["hard_risk"] = guard.status() if guard is not None else {"enabled": False}
+        if guard is not None:
+            out["hard_risk"]["max_notional_usdt"] = round(guard.max_notional_usdt, 2)
+        if lg is None:
+            out["ladder"] = {
+                "enabled": False,
+                "reason": ("模拟盘不启用阶梯（无限制）" if self._env_kind() == "sim"
+                           else "ladder.enabled=false 或未配置"),
+            }
+            out["available_cap_usdt"] = round(
+                float(self.state.get("last_equity") or 0.0), 2)
+            return out
+        st = lg.status()
+        st["enabled"] = True
+        out["ladder"] = st
+        out["available_cap_usdt"] = round(lg.cap_usdt, 2)
+        return out
+
     def _rebuild_broker(self, env: str) -> None:
         """按 sim / live 重建 broker。签名串不含域名，所以 key 不用换。
 
@@ -572,6 +682,11 @@ class Engine:
         )
         self.broker = new
         self.source = self._env_kind()  # 用唯一判定入口，与 __init__ 一致
+        # 阶梯状态机：仅实盘 + ladder.enabled 才建（模拟盘完全跳过限制）
+        self.ladder = self._build_ladder(env)
+        # 阶梯启用时，硬风控名义额上限以「作战上限 × 杠杆」为准，
+        # 而不是配置里的静态值（扩容后要同步放大）。
+        self._sync_guard_to_ladder()
         # 资产缓存必须立刻失效，否则切换后最多 5 秒还显示上一个账户的钱
         with self._asset_lock:
             self._asset_cache = None
@@ -1795,6 +1910,10 @@ class Engine:
             "trail_atr_mult": slot.cfg.trail_atr_mult,
             "trail_activate_r": slot.cfg.trail_activate_r,
             "param_schema": [p.to_dict() for p in spec.params],
+            "adaptive_sizing": bool(getattr(slot.cfg, "adaptive_sizing", True)),
+            # 阶梯实时状态：作战上限 / 有效杠杆 / 单笔名义额上限
+            # 让页面能一眼看出「当前这一单最多能开多大」。
+            "ladder": self._ladder_view(),
             "position": rec or None,
             "stats": {
                 "signals": slot.signals,
@@ -2447,6 +2566,37 @@ class Engine:
             f"本金 {principal:.0f} USDT，每赚 {target:.0f} USDT 划回{('现货' if to_account == 'SPOT' else '理财')}。"
         )
         return self.profit_lock()
+
+    def _check_ladder(self, equity: float, positions: list) -> None:
+        """棘轮阶梯推进：空仓时判定是否完成一轮。
+
+        奇数轮划转 step_usdt 保本；偶数轮扩容 cap 并放大硬风控名义额上限。
+        有持仓时什么都不做（划走保证金会强平）。
+
+        **dry_run 保护**：dry_run=true 时只报告「本应触发什么」，
+        绝不真的划转 —— 划转是真金白银操作，不受 dry_run 保护就等于
+        把「只看不下单」的承诺破坏掉。
+        """
+        lg = getattr(self, "ladder", None)
+        if lg is None:
+            return
+        if self.cfg.runtime.dry_run:
+            # 只读探测：满足条件时提示，不执行
+            trig = lg.next_trigger_equity()
+            if equity >= trig and not positions:
+                nxt = lg.rounds + 1
+                act = "划转保本" if nxt % 2 == 1 else "扩容"
+                self.alert(
+                    "info",
+                    f"[DRY-RUN] 棘轮第 {nxt} 轮条件已满足（权益 {equity:.2f} ≥ "
+                    f"{trig:.2f}），届时将{act}；dry_run 下不执行划转。")
+            return
+        res = lg.step(equity=equity, has_positions=bool(positions), broker=self.broker)
+        if res.get("action") == "expand":
+            # 扩容后必须同步放大硬风控上限，否则扩出来的额度用不上
+            self._sync_guard_to_ladder()
+        elif res.get("action") == "failed":
+            self.alert("error", f"棘轮第 {res.get('round')} 轮失败：{res.get('reason')}")
 
     def _check_profit_lock(self, equity: float, positions: list) -> None:
         """第一次赚够目标利润就把**全部初始本金**锁定，之后不再自动划。
@@ -4652,7 +4802,13 @@ class Engine:
             return
 
         stop = entry * (1 - sig.stop_pct) if sig.position_side == "long" else entry * (1 + sig.stop_pct)
-        risk_budget, margin_budget = self._budgets(equity, positions)
+        # 阶梯启用时，仓位规模以「作战上限」为准而不是整个账户权益：
+        # 50U 本金赚到 100U 后，奇数轮已划走利润，合约只剩 50U 可作战。
+        sizing_equity = self._ladder_sizing_equity(equity)
+        risk_budget, margin_budget = self._budgets(sizing_equity, positions)
+        _lev = (self.cfg.exchange.default_leverage_sim
+                if self._env_kind() == 'sim'
+                else self.cfg.exchange.default_leverage)
 
         try:
             plan = plan_entry(
@@ -4660,10 +4816,8 @@ class Engine:
                 position_side=sig.position_side,
                 entry=entry,
                 stop=stop,
-                equity=equity,
-                leverage=(self.cfg.exchange.default_leverage_sim
-                         if self._env_kind() == 'sim'
-                         else self.cfg.exchange.default_leverage),
+                equity=sizing_equity,
+                leverage=_lev,
                 cfg=self._risk_cfg_for_entry(),
                 risk_pct=slot.risk_pct,
                 risk_budget=risk_budget,
@@ -4675,6 +4829,36 @@ class Engine:
             slot.last_reason = str(exc)
             self.alert("warn", f"[{slot.id}] 风控拒绝（{sig.reason}）：{exc}")
             return
+
+        # ---- 自适应校准：把「理论仓位」校准为「一定能成交且风险可控」 ----
+        # 只改执行参数（qty），不动策略信号逻辑。模拟盘绕过风控时跳过。
+        if not _bypass and bool(getattr(slot.cfg, "adaptive_sizing", True)):
+            lg = getattr(self, "ladder", None)
+            cap = lg.cap_usdt if lg is not None else sizing_equity
+            fb = lg.fee_buffer if lg is not None else 0.05
+            adj = adaptive_mod.calibrate(
+                qty=plan.qty, entry=entry, stop=stop, plan=plan,
+                cap_usdt=cap, leverage=_lev,
+                min_qty=adaptive_mod.fetch_min_qty(self.broker, plan.symbol),
+                fee_buffer_pct=fb,
+                max_risk_pct=float(getattr(self.cfg.risk, "max_risk_per_trade", 0.02)),
+                enabled=True,
+            )
+            if not adj.ok:
+                # 优雅跳过：不重试、不刷日志（同一信号每根 K 线只评估一次）
+                slot.rejects += 1
+                slot.last_reason = f"{adj.code}：{adj.note}"
+                log.info("[%s] 自适应跳过 %s（%s）", slot.id, adj.code, adj.note)
+                return
+            if adj.code != adaptive_mod.ADAPTIVE_OK:
+                # 钳位/对齐后数量变了：同步回 plan，后续下单与记账都用新值
+                ratio = adj.qty / plan.qty if plan.qty > 0 else 1.0
+                plan.qty = adj.qty
+                plan.notional = adj.notional
+                plan.margin = plan.notional / max(1, _lev)
+                plan.risk_amount = adj.risk_amount
+                slot.last_reason = f"{adj.code}（×{ratio:.2f}）：{adj.note}"
+                log.info("[%s] 自适应校准 %s：%s", slot.id, adj.code, adj.note)
 
         if self.cfg.runtime.dry_run:
             self.alert("info", f"[DRY-RUN] [{slot.id}] 计划开仓 · {sig.reason} · {plan.describe()}")
@@ -4964,7 +5148,11 @@ class Engine:
 
         # 利润锁定：赚够目标利润就把本金划回现货/理财。即使策略停了也照常执行，
         # 因为这是"落袋为安"，跟策略开不开仓是两件事。
-        self._check_profit_lock(equity, positions)
+        # 棘轮阶梯启用时跳过旧 profit_lock，避免同一笔盈利被重复划转。
+        if getattr(self, "ladder", None) is not None:
+            self._check_ladder(equity, positions)
+        else:
+            self._check_profit_lock(equity, positions)
         # 分档动态止盈：浮盈达阈值自动减仓落袋（对标 Freqtrade minimal_roi）。
         # sim/live 同一条代码路径，只由 _env_kind() 决定告警文案与记账标记。
         # r_exit_enabled=True 时走 R 倍数体系（止盈/保本/ATR 追踪），

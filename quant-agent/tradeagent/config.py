@@ -210,6 +210,13 @@ class StrategyCfg:
     be_at_r: float | None = None
     trail_atr_mult: float | None = None
     trail_activate_r: float | None = None
+    # 自适应下单校准：只改「执行参数」，不动策略原始信号逻辑。
+    #   True 时，若按策略止损反推的名义额超过「作战上限 × 杠杆 × 95%」，
+    #   自动向下缩放到 95% 上限成交（预留 5% 手续费缓冲），避免被硬风控拒单；
+    #   若算出数量低于交易所 min_qty，则校验按 min_qty 开仓的理论止损额是否
+    #   落在单笔风险上限内：安全则对齐 min_qty 放行，超风险则优雅跳过
+    #   （ADAPTIVE_SKIP_RISK），不触发无效重试。
+    adaptive_sizing: bool = True
 
 
 @dataclass
@@ -235,6 +242,38 @@ class PortfolioCfg:
     max_total_risk: float = 0.04         # 全部槽位同时在险金额上限 / 总权益
     max_gross_margin_pct: float = 0.60   # 全部仓位保证金合计上限 / 总权益
     max_slots: int = 4                   # 同时运行的槽位数量硬上限
+
+
+@dataclass
+class LadderCfg:
+    """棘轮滚雪球阶梯：50U 初始作战本金 + 隔轮划转/扩容。
+
+    规则（仅实盘生效，模拟盘完全跳过）：
+      * 作战上限 cap 从 base_cap_usdt 起步，每「完成一轮」+step_usdt；
+      * 触发条件：空仓 且 权益 >= 当前 cap + step_usdt；
+      * 奇数轮（第 1、3、5… 次）：把 step_usdt 划转到 to_account（保本抽水），
+        合约账户作战上限不变；
+      * 偶数轮（第 2、4、6… 次）：不划转，cap += step_usdt（扩容），
+        并联动放大底层硬风控的单笔名义额上限为 cap × 杠杆。
+
+    与 profit_lock 的关系：ladder.enabled=True 时自动跳过旧 profit_lock，
+    避免同一次盈利被重复划转。
+    """
+    enabled: bool = False                # 默认关闭；显式打开才启用
+    base_cap_usdt: float = 50.0          # 初始作战本金上限（USDT）
+    step_usdt: float = 50.0              # 每轮利润步长（USDT）
+    to_account: str = "FUNDING"          # 划转目标：FUNDING（资金账户）/ SPOT（现货）
+    # 触发轮次的奇偶约定：奇数轮划转保本、偶数轮扩容（写死为规则，不开放配置）
+    # 手续费缓冲：名义额上限 = cap × 杠杆 × (1 - fee_buffer_pct)
+    fee_buffer_pct: float = 0.05
+
+    @property
+    def step(self) -> float:
+        return max(1.0, float(self.step_usdt or 50.0))
+
+    @property
+    def base(self) -> float:
+        return max(1.0, float(self.base_cap_usdt or 50.0))
 
 
 @dataclass
@@ -306,6 +345,7 @@ class Config:
     ui: UICfg = field(default_factory=UICfg)
     ai: AICfg = field(default_factory=AICfg)
     qq: QQCfg = field(default_factory=QQCfg)
+    ladder: LadderCfg = field(default_factory=LadderCfg)
 
 
 def _build(cls: Any, data: dict[str, Any] | None) -> Any:
@@ -483,4 +523,5 @@ def load(path: str | Path) -> Config:
         ui=_build(UICfg, raw.get("ui")),
         ai=_build(AICfg, raw.get("ai")),
         qq=_build(QQCfg, raw.get("qq")),
+        ladder=_build(LadderCfg, raw.get("ladder")),
     )
