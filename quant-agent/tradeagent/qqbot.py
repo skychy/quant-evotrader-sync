@@ -7,6 +7,7 @@ botpy；真正接收 WebSocket 消息由 qq_service.py 按需加载官方 SDK。
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 import threading
@@ -16,6 +17,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 API_BASE = "https://api.bot.qq.com"
 TOKEN_URL = API_BASE + "/app/getAppAccessToken"
@@ -185,6 +188,54 @@ class QQClient:
         path = (f"/v2/users/{esc}/messages" if kind == "user"
                 else f"/v2/groups/{esc}/messages")
         return self._authorized(path, {"msg_type": 2, "ark": ark},
+                                timeout=self.timeout)
+
+    def send_md_card(self, target_type: str, openid: str, payload: dict,
+                     *, fallback_text: str = "") -> dict:
+        """发送 QQ 官方免模板 Markdown 卡片（msg_type=2）。
+
+        三级平滑降级（保证消息必达）：
+          1. 带 keyboard 的 Markdown 卡片（按钮权限受限时 QQ 会返回错误）
+          2. 剥离 keyboard → 纯自定义 Markdown 卡片（msg_type=2）
+          3. 剥除 Markdown 标签 → msg_type=0 纯文本兜底
+        payload 形如 {"msg_type": 2, "markdown": {"content": ...[, "keyboard": ...]}}。
+        """
+        from . import qq_cards  # noqa: PLC0415
+        kind = str(target_type or "user").lower()
+        if kind not in ("user", "group"):
+            raise ValueError("推送目标类型必须是 user 或 group")
+        if not openid:
+            raise ValueError("推送目标 OpenID 为空")
+        esc = urllib.parse.quote(openid, safe="")
+        path = (f"/v2/users/{esc}/messages" if kind == "user"
+                else f"/v2/groups/{esc}/messages")
+        md = dict(payload.get("markdown") or {})
+        content = str(md.get("content") or "")
+
+        # ── 第 1 级：Markdown + Keyboard 按钮 ──
+        if md.get("keyboard"):
+            try:
+                return self._authorized(path, {"msg_type": 2,
+                                               "markdown": {"content": content,
+                                                            "keyboard": md["keyboard"]}},
+                                        timeout=self.timeout)
+            except Exception as exc:  # noqa: BLE001 - 按钮权限受限 → 剥离重发
+                log.warning("Markdown 卡片带按钮发送失败，剥离 keyboard 重发：%s",
+                            str(exc)[:160])
+
+        # ── 第 2 级：纯自定义 Markdown 卡片（msg_type=2）──
+        try:
+            return self._authorized(path, {"msg_type": 2,
+                                           "markdown": {"content": content}},
+                                    timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001 - Markdown 校验失败 → 纯文本兜底
+            log.warning("Markdown 卡片发送失败，降级 msg_type=0 纯文本：%s",
+                        str(exc)[:160])
+
+        # ── 第 3 级：剥除格式标签，msg_type=0 纯文本兜底 ──
+        text = (fallback_text
+                or qq_cards.strip_markdown_to_text(content))[:1800]
+        return self._authorized(path, {"msg_type": 0, "content": text},
                                 timeout=self.timeout)
 
     def callback(self, event_id: str) -> dict:

@@ -361,6 +361,8 @@ class QQCfg:
     # 互动按钮卡片（Keyboard / INTERACTION_CREATE）
     enable_buttons: bool = True
     button_template_id: str = ""     # 可选：QQ 开放平台的卡片模板 ID；空则降级纯文本
+    # 全量卡片化：所有消息（推送/回复/确认/告警）统一走免模板 Markdown 卡片
+    all_messages_card: bool = True
     # 分级通知路由（防模拟盘刷屏）：
     # 实盘全量推送；模拟盘默认只推 protection 告警与每日 digest 战报
     notify_live: str = "all"          # all | protection,digest | none

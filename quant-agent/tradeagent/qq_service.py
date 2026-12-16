@@ -104,7 +104,15 @@ class TradeQQBot:
                 if reply == "__CHART__":
                     await owner._reply_chart("user", oid, message)
                     return
-                await message.reply(content=reply[:1800])
+                # 全量卡片化：回复走免模板 Markdown 卡片（三级降级）
+                if owner._card_enabled():
+                    try:
+                        owner._reply_md("user", oid, reply)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("卡片化回复失败，回退文本：%s", exc)
+                        await message.reply(content=reply[:1800])
+                else:
+                    await message.reply(content=reply[:1800])
 
             async def on_interaction_create(self, interaction: Any) -> None:
                 """互动按钮点击回调：路由动作 → 回执 → 回复结果。"""
@@ -127,14 +135,28 @@ class TradeQQBot:
                 except Exception as exc:  # noqa: BLE001 - 回执失败不影响业务
                     log.warning("按钮回执失败：%s", exc)
                 if not owner.processor._is_admin(oid):
-                    await interaction.reply(content="无权限：仅白名单可操作")
+                    if owner._card_enabled():
+                        try:
+                            owner._reply_md("user", oid, "无权限：仅白名单可操作")
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("卡片化回复失败：%s", exc)
+                            await interaction.reply(content="无权限：仅白名单可操作")
+                    else:
+                        await interaction.reply(content="无权限：仅白名单可操作")
                     return
                 reply = await asyncio.to_thread(owner.router.route, action, key, oid)
                 if reply == "__CHART__":
                     await owner._reply_chart("user", oid, interaction)
                     return
                 if reply:
-                    await interaction.reply(content=reply[:1800])
+                    if owner._card_enabled():
+                        try:
+                            owner._reply_md("user", oid, reply)
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("卡片化回复失败：%s", exc)
+                            await interaction.reply(content=reply[:1800])
+                    else:
+                        await interaction.reply(content=reply[:1800])
 
             async def on_group_at_message_create(self, message: Any) -> None:
                 oid = str((getattr(message.author, "member_openid", None)
@@ -149,7 +171,14 @@ class TradeQQBot:
                     await message.reply(content=f"本群 OpenID：\n{group_oid}\n\n群推送目标填写：group:{group_oid}")
                     return
                 reply = await asyncio.to_thread(owner.processor.handle, text, oid)
-                await message.reply(content=reply[:1800])
+                if owner._card_enabled():
+                    try:
+                        owner._reply_md("user", oid, reply)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("卡片化回复失败：%s", exc)
+                        await message.reply(content=reply[:1800])
+                else:
+                    await message.reply(content=reply[:1800])
 
         return OfficialClient(intents=intents)
 
@@ -163,15 +192,30 @@ class TradeQQBot:
         else:
             err = ""
         if not png:
-            await message.reply(
-                content=f"净值图生成失败：{err or '权益历史不足'}（已降级为文本）")
+            err_txt = f"净值图生成失败：{err or '权益历史不足'}（已降级为文本）"
+            if self._card_enabled():
+                try:
+                    self._reply_md(target_type, openid, err_txt)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("图表降级回执卡片失败：%s", exc)
+                    await message.reply(content=err_txt)
+            else:
+                await message.reply(content=err_txt)
             return
         try:
             await asyncio.to_thread(self.sender.send_image,
                                     target_type, openid, png)
         except Exception as exc:  # noqa: BLE001
             log.warning("发送净值图失败：%s", exc)
-            await message.reply(content=f"净值图发送失败：{exc}")
+            err_txt = f"净值图发送失败：{exc}"
+            if self._card_enabled():
+                try:
+                    self._reply_md(target_type, openid, err_txt)
+                except Exception as exc2:  # noqa: BLE001
+                    log.warning("图表降级回执卡片失败：%s", exc2)
+                    await message.reply(content=err_txt)
+            else:
+                await message.reply(content=err_txt)
 
     def _load_cursor(self) -> dict[str, Any]:
         try:
@@ -219,20 +263,45 @@ class TradeQQBot:
             await asyncio.sleep(15)
 
     def _push_digest(self) -> None:
-        """每日战报：状态 + 持仓 + 近 5 笔成交，按分级通知路由。"""
+        """每日战报：状态 + 持仓 + 近 5 笔成交，按分级通知路由（卡片化）。"""
         if not self._notify_ok("digest"):
             return
         try:
+            from . import qq_cards  # noqa: PLC0415
             status = self.processor.get("/api/state")
-            tag = "🟢【实盘】" if self._env_kind() == "live" else "🔵【模拟】"
-            text = (f"{tag} 每日战报 {time.strftime('%Y-%m-%d')}\n"
+            env = self._env_kind()
+            tag = "🟢【实盘】" if env == "live" else "🔵【模拟】"
+            text = (f"每日战报 {time.strftime('%Y-%m-%d')}\n"
                     f"权益 {status.get('equity')} USDT · 日初 {status.get('day_start_equity')} USDT\n"
                     f"持仓 {len(status.get('positions') or [])} 个 · "
                     f"{'DRY-RUN' if status.get('dry_run') else '实盘'}")
+            payload = qq_cards.text_to_md_card(text, env_tag=tag)
             for target in self.targets:
-                self.sender.send(target["type"], target["id"], text)
+                self.sender.send_md_card(target["type"], target["id"],
+                                         payload, fallback_text=text)
         except Exception as exc:  # noqa: BLE001
             log.warning("每日战报推送失败：%s", exc)
+
+    def _card_enabled(self) -> bool:
+        """全局卡片开关：默认 true（所有消息走免模板 Markdown 卡片）。"""
+        try:
+            return bool(getattr(self.cfg.qq, "all_messages_card", True))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _reply_md(self, target_type: str, openid: str, text: str,
+                  *, env: str = "") -> None:
+        """把任意文本回复/推送统一走免模板 Markdown 卡片（三级降级）。
+
+        卡片化：text_to_md_card 首行作标题，其余作列表；含按钮的已由
+        调用方用专用 card_*_md 生成。失败由 sender.send_md_card 三级降级。
+        """
+        from . import qq_cards  # noqa: PLC0415
+        env_tag = ("🔵【模拟】" if env == "sim"
+                   else "🟢【实盘】" if env == "live" else "")
+        payload = qq_cards.text_to_md_card(text, env_tag=env_tag)
+        self.sender.send_md_card(target_type, openid, payload,
+                                 fallback_text=text)
 
     def _env_kind(self) -> str:
         """当前推送环境（sim/live）。按 state.data_source 判定并缓存 60 秒。"""
@@ -321,7 +390,25 @@ class TradeQQBot:
             text = f"{env_tag} [{item.get('level','info').upper()}] {item.get('text','')}"
             sent_card = False
             q = self.cfg.qq
-            if getattr(q, "enable_buttons", True):
+            # 全量卡片化：优先免模板 Markdown 卡片（风控/告警），带高危按钮
+            if self._card_enabled():
+                try:
+                    from . import qq_cards  # noqa: PLC0415
+                    cat = self._alert_category(item)
+                    lvl = str(item.get("level") or "info")
+                    sev = "error" if lvl in ("error", "critical") else (
+                        "warn" if lvl == "warn" else "info")
+                    payload = qq_cards.card_risk_md(
+                        title=str(item.get("text") or "风控告警")[:40],
+                        detail=str(item.get("text") or ""),
+                        env=self._env_kind(), severity=sev)
+                    for target in self.targets:
+                        self.sender.send_md_card(target["type"], target["id"],
+                                                 payload, fallback_text=text)
+                    sent_card = True
+                except Exception as exc:  # noqa: BLE001 - 卡片失败必须降级文本
+                    log.warning("发送免模板卡片失败，降级为文本：%s", exc)
+            elif getattr(q, "enable_buttons", True):
                 try:
                     from . import qq_cards  # noqa: PLC0415
                     cat = self._alert_category(item)
@@ -368,6 +455,7 @@ class TradeQQBot:
                             target["type"], target["id"], exc)
 
     def _push_news(self) -> None:
+        from . import qq_cards  # noqa: PLC0415
         data = self.processor.get("/api/news?source=all&limit=20")
         seen = self.cursor.setdefault("news", {})
         for item in data.get("fresh") or []:
@@ -375,8 +463,10 @@ class TradeQQBot:
             if seen.get(key):
                 continue
             text = f"【{item.get('source')} 资讯】{item.get('title')}\n{item.get('url')}"
+            payload = qq_cards.text_to_md_card(text)
             for target in self.targets:
-                self.sender.send(target["type"], target["id"], text)
+                self.sender.send_md_card(target["type"], target["id"], payload,
+                                         fallback_text=text)
             seen[key] = int(time.time())
             self._save_cursor()
         # 只保留最近 500 条，长期运行不会无限增长。
