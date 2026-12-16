@@ -1416,6 +1416,8 @@ class Engine:
             "agent_url": cfg.agent_url,
             "button_template_id": cfg.button_template_id,
             "enable_buttons": bool(cfg.enable_buttons),
+            # 全量卡片化开关：所有消息统一走免模板 Markdown 卡片
+            "all_messages_card": bool(getattr(cfg, "all_messages_card", True)),
             "owner_openids": cfg.owner_openids,
             "notify_live": cfg.notify_live,
             "notify_sim": cfg.notify_sim,
@@ -1456,6 +1458,8 @@ class Engine:
             new.button_template_id = str(payload.get("button_template_id") or "").strip()
         if "enable_buttons" in payload:
             new.enable_buttons = bool(payload.get("enable_buttons"))
+        if "all_messages_card" in payload:
+            new.all_messages_card = bool(payload.get("all_messages_card"))
         if "owner_openids" in payload:
             new.owner_openids = str(payload.get("owner_openids") or "").strip()
         if "notify_live" in payload:
@@ -1500,6 +1504,7 @@ class Engine:
                 "agent_url": new.agent_url,
                 "button_template_id": new.button_template_id,
                 "enable_buttons": new.enable_buttons,
+                "all_messages_card": bool(getattr(new, "all_messages_card", True)),
                 "owner_openids": new.owner_openids,
                 "notify_live": new.notify_live,
                 "notify_sim": new.notify_sim,
