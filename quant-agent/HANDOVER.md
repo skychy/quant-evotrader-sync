@@ -126,7 +126,7 @@ python -m pytest tests -q        # 或 unittest
 ## 7. 待修问题 / 已知风险（接手重点）
 
 1. **`api.py` 已统一（重构完成）**：`/evolve` 与 `/api/evolve/*` 均重定向/410 到 `api.evolve_base_url`
-   - 默认 `http://192.168.1.10:8777`（局域网可达，勿写 127.0.0.1）
+   - 默认 `http://192.168.1.101:8777`（局域网可达，勿写 127.0.0.1）
    - 不再引用不存在的 `tradeagent.evolve` 模块（`api.py.sim` 冗余已删除，live/sim 共用同一份 `api.py`）
 2. **`legacy-evolve/` 已归档**：移入 `_archive/legacy-evolve/`，旧版 EvoTrader 已由 8777 取代，**不要再在上面开发**
 3. **live 环境为实盘**（`sandbox: false`）：开启 `strategy_enabled` 前务必先确认风控参数与 `WeexBroker` 下单链路，且先跑 sim 验证

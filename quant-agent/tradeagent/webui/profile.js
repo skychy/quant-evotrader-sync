@@ -1123,7 +1123,7 @@
     btn.textContent = "分析中…";
     box.innerHTML = '<div class="pf-empty">正在让 AI 分析 AlphaMaster 训练情况，请稍候…</div>';
     try {
-      const amHost = location.hostname || "192.168.1.10";
+      const amHost = location.hostname || "192.168.1.101";
       const r = await fetch("/api/am/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

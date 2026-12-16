@@ -558,7 +558,7 @@ def make_handler(engine: Engine, cfg: Config):
                 # 302 跳到 evolve_base_url（默认局域网可达，不能写 127.0.0.1）。
                 _evo_base = getattr(cfg, "api", None)
                 _evo_url = (getattr(_evo_base, "evolve_base_url", None)
-                            or "http://192.168.1.10:8777")
+                            or "http://192.168.1.101:8777")
                 self.send_response(302)
                 self.send_header("Location", _evo_url)
                 self.end_headers()
@@ -595,7 +595,7 @@ def make_handler(engine: Engine, cfg: Config):
                     # 进化控制台已迁移到 8777；此路由 410 Gone 并告知新地址。
                     _evo_base = getattr(cfg, "api", None)
                     _evo_url = (getattr(_evo_base, "evolve_base_url", None)
-                                or "http://192.168.1.10:8777")
+                                or "http://192.168.1.101:8777")
                     self._send(410, {"ok": False,
                                      "error": "moved_to_evotrader",
                                      "url": _evo_url})
@@ -792,7 +792,7 @@ def make_handler(engine: Engine, cfg: Config):
                 # 进化控制台已迁移到 8777；POST 同样 410 Gone。
                 _evo_base = getattr(cfg, "api", None)
                 _evo_url = (getattr(_evo_base, "evolve_base_url", None)
-                            or "http://192.168.1.10:8777")
+                            or "http://192.168.1.101:8777")
                 self._send(410, {"ok": False,
                                  "error": "moved_to_evotrader",
                                  "url": _evo_url})

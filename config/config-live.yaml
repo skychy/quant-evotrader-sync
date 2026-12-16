@@ -81,7 +81,7 @@ api:
   host: 0.0.0.0
   port: 8787
   token_env: AGENT_API_TOKEN
-  evolve_base_url: http://192.168.1.10:8777
+  evolve_base_url: http://192.168.1.101:8777
 # evotrader-v2 执行器配置（WeexBrokerExecutor 桥接用）
 live:
   order_enabled: false            # 红线：默认关闭，显式打开才可能真下单

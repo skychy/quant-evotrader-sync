@@ -108,7 +108,7 @@ api:
   port: 8787
   token_env: AGENT_API_TOKEN
   # 进化控制台已迁移到 EvoTrader v2（8777）；本地开发保持局域网可达地址，勿写 127.0.0.1
-  evolve_base_url: http://192.168.1.10:8777
+  evolve_base_url: http://192.168.1.101:8777
 
 # 策略库有 18 个策略，name 选一个，params 只写该策略支持的参数（不写则用默认值）。
 # 完整清单：curl -H "X-Agent-Token: $TOKEN" http://127.0.0.1:8787/api/strategies

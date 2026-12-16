@@ -1,7 +1,7 @@
 # AGENTS.md — 项目基建与防踩坑规范
 
 > 本文件是 **Codex / AI 助手接手本项目时的强制阅读材料**。
-> 面向 192.168.1.10 服务器上的三套常驻服务，以及 WEEX 行情链路的关键约束。
+> 面向 192.168.1.101 服务器上的三套常驻服务，以及 WEEX 行情链路的关键约束。
 > 任何改动前先读本文件；违反红线会导致不可逆的实盘资金损失。
 
 ---
@@ -22,7 +22,7 @@
 
 ---
 
-## 1. 三套常驻服务定位（服务器 192.168.1.10）
+## 1. 三套常驻服务定位（服务器 192.168.1.101）
 
 | 端口 | 服务 | 配置 | 说明 |
 |------|------|------|------|
@@ -30,7 +30,7 @@
 | **8787** | LiveOps 实盘控制台 | `/opt/quant-agent` + `config-live.yaml` | **实盘**（`sandbox: false`）；systemd `trade-agent-live.service` |
 | **8788** | LiveOps 模拟控制台 | `/opt/quant-agent-sim` + `config-sim.yaml` | **模拟盘**（`sandbox: true`）；systemd `trade-agent-sim.service` |
 
-- 三个服务都监听 `0.0.0.0`，通过局域网浏览器直接访问 `http://192.168.1.10:<port>/`。
+- 三个服务都监听 `0.0.0.0`，通过局域网浏览器直接访问 `http://192.168.1.101:<port>/`。
 - **服务名（systemd）**：`evotrader.service`、`trade-agent-live.service`、`trade-agent-sim.service`。
 - 重启 live/sim **必须用 systemctl**，不要 kill+nohup（会与 `Restart=always` 竞态、丢凭证）。
 
@@ -69,12 +69,12 @@
 ## 5. 进化控制台路由（已迁移，勿回退）
 
 - `/evolve` 与 `/api/evolve/*` 在 `api.py`（8787/8788）已改为：
-  - `/evolve` → 302 重定向到 `api.evolve_base_url`（默认 `http://192.168.1.10:8777`）；
+  - `/evolve` → 302 重定向到 `api.evolve_base_url`（默认 `http://192.168.1.101:8777`）；
   - `/api/evolve/*`（GET/POST）→ 410 Gone，JSON 带 `{"error":"moved_to_evotrader","url":...}`。
 - **不要**再改回 `from .evolve.bridge import get_route_request`——`tradeagent/evolve/` 子包已不存在，
   那样会重新引入 500 错误。
-- `evolve_base_url` 默认值**不能写 `127.0.0.1`**（局域网浏览器访问 192.168.1.10:8787 时，
-  302 跳到 127.0.0.1 会跳到用户本地电脑）；默认用 `http://192.168.1.10:8777`。
+- `evolve_base_url` 默认值**不能写 `127.0.0.1`**（局域网浏览器访问 192.168.1.101:8787 时，
+  302 跳到 127.0.0.1 会跳到用户本地电脑）；默认用 `http://192.168.1.101:8777`。
 
 ---
 

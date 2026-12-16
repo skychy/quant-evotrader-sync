@@ -34,7 +34,7 @@
 ## 运行与测试
 ```bash
 # 服务器
-sudo systemctl restart evotrader.service   # http://192.168.1.10:8777
+sudo systemctl restart evotrader.service   # http://192.168.1.101:8777
 # 回测（本地或服务器）
 python -m sim.runner 6 1000 --parallel
 python -m sim.dummy_decider               # 假 AI 基准，改引擎后应输出固定统计

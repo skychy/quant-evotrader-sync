@@ -1,6 +1,6 @@
 # 量化交易系统 · 项目交接总览
 
-> 面向 Codex 接手审核 / 后续开发。本包把 LXC 服务器 `192.168.1.10` 上的**全部量化交易项目**整合为一个交接单元。
+> 面向 Codex 接手审核 / 后续开发。本包把 LXC 服务器 `192.168.1.101` 上的**全部量化交易项目**整合为一个交接单元。
 
 ## 一、项目全景（三服务）
 
@@ -10,7 +10,7 @@
 | **LiveOps 控制台·实盘** | 8787 | `/opt/quant-agent` | `quant-agent/` | Trade Agent 实盘环境（`config-live.yaml`，`sandbox:false`） | `trade-agent-live.service` active |
 | **LiveOps 控制台·模拟** | 8788 | `/opt/quant-agent-sim` | `quant-agent/`（同套代码双环境） | Trade Agent 模拟盘环境（`config-sim.yaml`，`sandbox:true`） | `trade-agent-sim.service` active |
 
-**三者同机**（`192.168.1.10`，root/trader 用户），共用一个 `.venv` 体系与 `/etc/trade-agent/` 配置目录，`EvoTrader v2` 复用 LiveOps 控制台的 broker / QQ 机器人 / 大模型配置。
+**三者同机**（`192.168.1.101`，root/trader 用户），共用一个 `.venv` 体系与 `/etc/trade-agent/` 配置目录，`EvoTrader v2` 复用 LiveOps 控制台的 broker / QQ 机器人 / 大模型配置。
 
 ## 二、项目间关系
 
@@ -83,7 +83,7 @@ handover/
     └── requirements.txt
 ```
 
-## 六、启动 / 停止（服务器 192.168.1.10）
+## 六、启动 / 停止（服务器 192.168.1.101）
 
 ```bash
 # EvoTrader v2 (8777)
@@ -117,5 +117,5 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8788/   # 期望 200
 ## 八、已知风险 / 限制
 
 - 服务器 `/opt/quant-agent` 与 `/opt/quant-agent-sim` 各含大量 rollback/备份目录（占 150M+），接手时可清理。
-- `quant-agent/tradeagent/api.py` 已统一：`/evolve` 与 `/api/evolve/*` 均重定向/410 到 `evolve_base_url`（默认 `http://192.168.1.10:8777`），不再引用不存在的 `tradeagent.evolve` 模块（`api.py.sim` 冗余已删除，live/sim 同源共用）。
+- `quant-agent/tradeagent/api.py` 已统一：`/evolve` 与 `/api/evolve/*` 均重定向/410 到 `evolve_base_url`（默认 `http://192.168.1.101:8777`），不再引用不存在的 `tradeagent.evolve` 模块（`api.py.sim` 冗余已删除，live/sim 同源共用）。
 - 交易所 DNS 污染（WEEX/Gate），配置里 `dns_seed` 已内建种子 IP；服务器直连出网不稳，EvoTrader 用种子 IP 重试。
