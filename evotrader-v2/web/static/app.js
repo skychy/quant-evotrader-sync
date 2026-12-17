@@ -1033,6 +1033,48 @@
 
   /* ---------------- 设置页 ---------------- */
   let cfgLoaded = false, CFG = {};
+
+  // ---- 模型配置 & 兜底 API 实时连通状态（GET /api/llm/health） ----
+  function hostOf(u) {
+    return String(u || "").replace(/^https?:\/\//, "").replace(/\/v1\/?$/, "").replace(/\/$/, "");
+  }
+  function renderHealthBadge(id, d, label) {
+    const el = $(id);
+    if (!el) return;
+    d = d || {};
+    const host = hostOf(d.base_url);
+    if (d.status === "online") {
+      el.className = "health-badge ok";
+      el.textContent = "🟢 " + label + "已连接" + (host ? " · " + host : "") +
+        " · " + (d.latency_ms == null ? "-" : d.latency_ms + "ms");
+    } else if (d.status === "offline") {
+      el.className = "health-badge bad";
+      el.textContent = "🔴 " + label + "已掉线 · " + (d.error || "连接失败");
+    } else {
+      el.className = "health-badge idle";
+      el.textContent = "⚪ " + label + "未配置";
+    }
+    el.title = "最近检测：" + (d.checked_at || "-") + (d.url ? " · " + d.url : "");
+  }
+  async function refreshLlmHealth(force) {
+    const badge = $("modelHealthBadge"), fbBadge = $("fallbackHealthBadge");
+    if (!badge && !fbBadge) return;               // 设置页尚未渲染
+    if (force && badge) { badge.className = "health-badge checking"; badge.textContent = "◌ 正在检测…"; }
+    try {
+      const res = await fetch("/api/llm/health" + (force ? "?force=1" : ""), { cache: "no-store" });
+      const d = await res.json();
+      if (!res.ok || d.ok === false) throw new Error(d.error || ("HTTP " + res.status));
+      renderHealthBadge("modelHealthBadge", d.primary, "主 API ");
+      renderHealthBadge("fallbackHealthBadge", d.fallback, "兜底");
+      const hint = $("modelHealthHint");
+      if (hint) hint.textContent = "最近检测：" + (d.checked_at || "-") +
+        " · 主 API 与兜底 API 的 /models 连通状态，每 30 秒自动刷新。";
+    } catch (e) {
+      renderHealthBadge("modelHealthBadge", { status: "offline", error: "状态读取失败" }, "主 API ");
+      renderHealthBadge("fallbackHealthBadge", { status: "unconfigured" }, "兜底");
+    }
+  }
+
   function bindCardSummary() {
     const summary = $("cardsSummary");
     let requestId = 0;
@@ -1122,6 +1164,7 @@
       </div>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
+        <span class="health-badge idle" id="modelHealthBadge" role="status">⚪ 检测中…</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
         <div class="set-row"><label>API URL</label>
           <input class="txt w" id="setBase" placeholder="https://.../v1" value="${esc(CFG.model ? CFG.model.base : "")}"></div>
@@ -1132,10 +1175,14 @@
                  placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
         <div class="set-row settings-actions" style="flex-wrap:wrap;gap:8px">
           <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
+          <button class="icon-btn" id="testLlmConn" type="button">测试连接</button>
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
+        <div class="set-hint" id="modelHealthHint">主 API 连通状态每 30 秒自动检测，也可点「测试连接」立即刷新。</div>
         <div class="set-hint settings-footer">填写 API 基础地址，不带 /chat/completions；留空使用默认接口。切换地址时请填写对应的 Key。Key 仅保存在本地，保存后下次调用生效。</div>
         <div class="set-sep"></div>
+        <div class="card-h" style="margin-bottom:6px"><span class="card-t">FALLBACK · 在线兜底 API</span>
+          <span class="health-badge idle" id="fallbackHealthBadge" role="status">⚪ 兜底未配置</span></div>
         <div class="set-row"><label>在线兜底 URL</label>
           <input class="txt w" id="setFbBase" placeholder="留空=不启用兜底" value="${esc(FB.base)}"></div>
         <div class="set-row"><label>兜底模型名</label>
@@ -1299,6 +1346,7 @@
         $("setFbKey").placeholder = fb.has_key ? (fb.key_mask + "（留空=不改）") : "填入兜底 Key";
         msg.textContent = fb.enabled ? "已保存（兜底已启用）" : "已保存";
         setTimeout(() => { msg.textContent = ""; }, 2500);
+        refreshLlmHealth(1);   // 地址可能刚改，立即重测主 API / 兜底
       } else { msg.textContent = ""; }
     };
     const testQQ = async () => {
@@ -1319,9 +1367,15 @@
       }
     };
     $("testQQ").onclick = testQQ;
+    $("testLlmConn").onclick = async () => {
+      const btn = $("testLlmConn");
+      btn.disabled = true; btn.textContent = "测试中…";
+      try { await refreshLlmHealth(1); } finally { btn.disabled = false; btn.textContent = "测试连接"; }
+    };
     $("traceBtn2").onclick = loadTrace;
     bindCardSummary();
     cfgLoaded = true;
+    refreshLlmHealth();
   }
   async function postCfg(body) {
     if (mutating) return null;
@@ -1396,4 +1450,5 @@
   setInterval(loadState, 1000);
   setInterval(loadBars, 2500);
   setInterval(loadHeat, 3000);
+  setInterval(refreshLlmHealth, 30000);   // 模型/兜底连通状态每 30 秒自动检测
 })();

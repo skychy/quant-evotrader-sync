@@ -497,3 +497,12 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .support-body b { color: #f5c451; font-weight: 700; }
 .support-body .support-price { font-size: 17px; }
 .set-sep { border-top: 1px solid #2a3242; margin: 14px 0 4px; }
+
+/* 模型配置 & 兜底 API 实时连通状态徽章 */
+.health-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+  border-radius: 999px; font: 600 11px var(--font); letter-spacing: .02em;
+  border: 1px solid transparent; white-space: nowrap; margin-left: auto; }
+.health-badge.ok { color: #7ee2a8; background: rgba(46,204,113,.10); border-color: rgba(46,204,113,.30); }
+.health-badge.bad { color: #ff9b9b; background: rgba(239,68,68,.10); border-color: rgba(239,68,68,.32); }
+.health-badge.idle { color: #9fb2c6; background: rgba(255,255,255,.05); border-color: #2a3242; }
+.health-badge.checking { color: #f5c451; background: rgba(245,196,81,.08); border-color: rgba(245,196,81,.30); }

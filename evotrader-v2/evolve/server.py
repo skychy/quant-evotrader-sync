@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import config as C
+from . import llm_sync
 from .engine import EvolutionEngine, ModeError
 from .notify import build_notifier
 
@@ -169,6 +170,9 @@ def get_shared_engine(config_path: str | Path) -> EvolutionEngine:
         if _SHARED["engine"] is None or _SHARED["key"] != key:
             ensure_env_guard(workdir, env_kind, config_path)
             cfg = C.load_config(workdir)
+            # 统一配置源：启动时把个人中心 / /watch 的生效大模型配置
+            # 对齐并持久化到 evolve_config.json，防止回退到旧地址。
+            llm_sync.reconcile(cfg, main_config=config_path)
             if not cfg.console.base_url:
                 cfg.console.base_url = _console_base_from_main_config(doc, env_kind)
             # 通知必须复用控制台真实主配置（sim：/etc/trade-agent/config-sim.yaml）。
@@ -187,6 +191,9 @@ def get_shared_engine(config_path: str | Path) -> EvolutionEngine:
 
 def dispatch_get(engine: EvolutionEngine, path: str, qs: dict) -> tuple[int, dict]:
     if path == "/api/evolve/status":
+        # 每次状态读取先对齐真值源：个人中心或 /watch 改了模型配置后
+        # 无需重启即可同步（只在值变化时写盘）。
+        llm_sync.reconcile(engine.cfg, main_config=getattr(engine, "_main_config", None))
         return 200, engine.snapshot()
     if path == "/api/evolve/events":
         try:

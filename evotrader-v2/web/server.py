@@ -203,6 +203,23 @@ def api_qq_test(req: Request):
     return JSONResponse(target.test_qq())
 
 
+@app.get("/api/llm/health")
+async def api_llm_health(force: int = 0):
+    """模型配置 & 兜底 API 的实时连通状态（分别探测 /models）。
+
+    前端「测试连接」按钮带 force=1；当前后端每次都做真实轻量探测，
+    故 force 只作语义标记，不影响结果。
+    """
+    from web import llm_health
+    try:
+        result = await run_in_threadpool(llm_health.health_snapshot)
+    except Exception as exc:  # noqa: BLE001 - 探测异常也要给前端结构化状态
+        result = {"ok": False, "error": str(exc)[:200],
+                  "primary": {"status": "offline", "error": str(exc)[:120]},
+                  "fallback": {"status": "unconfigured"}}
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/stream")
 def api_stream():
     """AI 实时分析：SSE 流式推送（思考 + 正文增量）。"""

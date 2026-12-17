@@ -19,6 +19,11 @@ from typing import Any
 VALID_MODES = ("learning", "paper", "live")
 # R2：旧版本曾把 console.timeout_sec 落成 4，会覆盖 10s 新默认；加载时做下限夹紧。
 MIN_CONSOLE_TIMEOUT_SEC = 10
+# 本机 llama.cpp 统一网关（OpenAI 兼容）。真值源仍是个人中心 / /watch 保存的
+# 模型配置（见 evolve/llm_sync.py），这里只作为「没配过」时的默认值，
+# 避免新工作目录回退到已失效的旧地址 192.168.1.12。
+DEFAULT_LLM_BASE_URL = "http://192.168.1.11:8080/v1"
+DEFAULT_LLM_MODEL = "Qwen3:14B"
 
 log = logging.getLogger(__name__)
 
@@ -50,8 +55,8 @@ class LLMCfg:
     自动切 fallback；两者都失败时由 advisor 回退到纯随机变异。
     """
     enabled: bool = False
-    base_url: str = ""            # 例：http://127.0.0.1:11434/v1
-    model: str = ""               # 例：qwen2.5:14b（兼容旧单模型配置）
+    base_url: str = DEFAULT_LLM_BASE_URL   # 例：http://127.0.0.1:11434/v1
+    model: str = DEFAULT_LLM_MODEL         # 例：qwen2.5:14b（兼容旧单模型配置）
     # 快慢模型分级：fast=高频逐棒实时推演（低延迟）；reasoning=盘后复盘/基因变异（深推理）。
     # 未单独指定时回退到 model（向后兼容旧配置）。
     fast_model: str = ""          # 例：deepseek-v4.1-flash
