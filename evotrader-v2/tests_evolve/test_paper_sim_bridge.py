@@ -7,7 +7,7 @@
   3. mode!=paper / sandbox=false → 拦截；
   4. 反手信号 → close_position(confirm="")；
   5. 成交字段 + positions() 回执写入本地 paper_ledger.jsonl；
-  6. RiskGuard 仍在 broker 内强制（用真实 ConsoleBroker + 假底层验证）。
+  6. paper/sim 双校验时跳过 broker 本地护栏，live/env=live 仍强制（真实 ConsoleBroker 验证）。
 """
 from __future__ import annotations
 
@@ -177,8 +177,42 @@ class PaperSimBridgeTests(unittest.TestCase):
         actions = [o["action"] for o in rec["broker"]["orders"]]
         self.assertIn("close_flip", actions)
 
-    def test_risk_guard_still_enforced(self):
-        """RiskGuard 保留：持仓达上限时 broker 拒绝，paper 不崩且账本记录错误。"""
+    def test_paper_sim_skips_risk_guard(self):
+        """paper + env=sim 双校验通过 → 跳过本地护栏，持仓达上限也能下单并记账。"""
+        inner = _FakeInnerBroker(env="sim")
+        b = BR.ConsoleBroker(
+            enabled=True,
+            risk=BR.RiskGuard(max_positions=0),  # 护栏本应拒绝任何开仓
+            notional_usdt=100.0,
+            console_cfg=SimpleNamespace(symbol="BTC/USDT:USDT"),
+            broker=inner,
+        )
+        eng, d = _engine_with(b)
+        with _last_signal(1):
+            eng._paper_step({"gene": _gene(), "fitness": 1.0})
+        places = [c for c in inner.calls if c[0] == "place_market"]
+        self.assertEqual(len(places), 1, "paper/sim 应跳过护栏成功开仓")
+        rec = _read_last(d)
+        self.assertTrue(rec["broker"]["eligible"])
+        self.assertEqual(rec["broker"]["orders"][0]["action"], "open")
+
+    def test_live_env_risk_guard_never_skipped(self):
+        """硬红线：env=live 时即便 skip_risk=True 也强制护栏（绝不跳过）。"""
+        inner = _FakeInnerBroker(env="live")
+        b = BR.ConsoleBroker(
+            enabled=True,
+            risk=BR.RiskGuard(max_positions=0),
+            notional_usdt=100.0,
+            console_cfg=SimpleNamespace(symbol="BTC/USDT:USDT"),
+            broker=inner,
+        )
+        with self.assertRaises(BR.BrokerBlocked):
+            b.place_market("buy", 0.1, client_id="t", price_hint=1000.0,
+                           confirm="LIVE", skip_risk=True)
+        self.assertEqual(inner.calls, [], "live 环境护栏拦截，不得有下单调用")
+
+    def test_default_call_still_enforces_risk_guard(self):
+        """live 路径不传 skip_risk（默认 False）→ 护栏原封不动保留。"""
         inner = _FakeInnerBroker(env="sim")
         b = BR.ConsoleBroker(
             enabled=True,
@@ -187,16 +221,9 @@ class PaperSimBridgeTests(unittest.TestCase):
             console_cfg=SimpleNamespace(symbol="BTC/USDT:USDT"),
             broker=inner,
         )
-        eng, d = _engine_with(b)
-        with _last_signal(1):
-            eng._paper_step({"gene": _gene(), "fitness": 1.0})
-        events = [e for e in eng._events if e["type"] == "paper_order_error"]
-        self.assertTrue(events, "风控拦截应记录 paper_order_error")
-        # 底层不得收到下单（护栏在 broker 内拦截）
+        with self.assertRaises(BR.BrokerBlocked):
+            b.place_market("buy", 0.1, client_id="t", price_hint=1000.0, confirm="")
         self.assertEqual(inner.calls, [])
-        rec = json.loads(open(os.path.join(d, "paper_ledger.jsonl"), encoding="utf-8").read().splitlines()[-1])
-        self.assertTrue(rec["broker"]["eligible"])
-        self.assertEqual(rec["broker"]["orders"], [])
 
 
 if __name__ == "__main__":

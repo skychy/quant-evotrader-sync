@@ -1186,7 +1186,7 @@ class EvolutionEngine:
                            action="close_flip", side=p_side, gene=gene_name)
                 open_pos = None
 
-        # 无持仓且新信号 → 开仓（权益只读同步自 8788；RiskGuard 在 broker 内强制）
+        # 无持仓且新信号 → 开仓（权益只读同步自 8788；paper/sim 双校验通过，跳过 broker 本地护栏）
         if open_pos is None and side_txt:
             price = float(bars[-1]["c"])
             try:
@@ -1203,7 +1203,7 @@ class EvolutionEngine:
             result = self._broker.place_market(
                 "buy" if last_sig > 0 else "sell", qty,
                 client_id=f"evo-paper-{self.generation}",
-                price_hint=price, confirm="")
+                price_hint=price, confirm="", skip_risk=True)
             events.append({"action": "open", "side": side_txt,
                            "qty": round(qty, 6), "price": price,
                            "signal": last_sig, "gene": gene_name,

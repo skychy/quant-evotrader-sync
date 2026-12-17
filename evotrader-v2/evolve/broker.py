@@ -185,17 +185,27 @@ class ConsoleBroker:
     def place_market(self, side: str, qty: float, *, client_id: str,
                      reduce_only: bool = False,
                      price_hint: float | None = None,
-                     confirm: str = "") -> dict:
-        """市价开/平仓（buy/sell）。下单前过护栏 + 实盘确认词。"""
+                     confirm: str = "",
+                     skip_risk: bool = False) -> dict:
+        """市价开/平仓（buy/sell）。下单前过护栏 + 实盘确认词。
+
+        skip_risk 仅供 paper 模式 + env=sim 的模拟盘试错使用（由调用方双校验后传入）。
+        硬红线：env=live 时无论 skip_risk 为何值都强制执行护栏，绝不跳过。
+        live 路径不传该参数（默认 False），风控检查原封不动。
+        """
         self._assert_writable(confirm)
-        equity = self.equity()
-        open_positions = len(self.positions())
-        notional = abs(float(qty)) * float(price_hint or 0.0)
-        ok, reason = self.risk.check(
-            equity=equity, open_positions=open_positions, notional=notional)
-        if not ok:
-            log.warning("evolve 下单被风控拦截：%s", reason)
-            raise BrokerBlocked(reason)
+        # 仅当显式 skip_risk 且 env=sim 时跳过本地护栏；live 环境永不跳过。
+        if not (skip_risk and str(self.env).strip().lower() == "sim"):
+            equity = self.equity()
+            open_positions = len(self.positions())
+            notional = abs(float(qty)) * float(price_hint or 0.0)
+            ok, reason = self.risk.check(
+                equity=equity, open_positions=open_positions, notional=notional)
+            if not ok:
+                log.warning("evolve 下单被风控拦截：%s", reason)
+                raise BrokerBlocked(reason)
+        else:
+            log.info("evolve paper/sim 试错：跳过本地护栏（env=%s）", self.env)
         try:
             result = self._broker.place_market(
                 self.symbol, side, qty, client_id, reduce_only=reduce_only)
