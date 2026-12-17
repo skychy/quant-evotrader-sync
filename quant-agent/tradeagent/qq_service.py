@@ -52,6 +52,7 @@ class TradeQQBot:
         self.client = self._make_client(botpy.Client, intents)
         self.processor = CommandProcessor(
             agent_url=q.agent_url, token=q.token,
+            evolve_url=getattr(cfg, "evolve_base_url", "") or "http://192.168.1.101:8777",
             admin_openids=parse_openids(q.admin_openids),
             owner_openids=parse_openids(getattr(q, "owner_openids", "")),
         )
@@ -395,7 +396,16 @@ class TradeQQBot:
             return False
         try:
             ref = self.sender.upload_media(target_type, openid, png)
-            text = "🧬 进化策略看板（前 5 名高盈亏比）\n样本外 + 模拟盘实测 · 晋升实盘需人工确认码"
+            # 顶部醒目展示 8777 当前档位徽章（纯学习/模拟盘测试/实盘交易）
+            try:
+                mode, _raw, _ok = self.processor.evo_current_mode()
+                from . import qq_cards  # noqa: PLC0415
+                badge = qq_cards.mode_badge(mode)
+            except Exception:  # noqa: BLE001
+                badge = "🧠 纯学习"
+            text = (f"▎当前档位：{badge}\n"
+                    "🧬 进化策略看板（前 5 名高盈亏比）\n"
+                    "样本外 + 模拟盘实测 · 晋升实盘需人工确认码")
             from . import qq_cards  # noqa: PLC0415
             payload = qq_cards.text_to_md_card(text, env_tag="🔵【模拟】")
             self.sender.send_md_card_with_media(

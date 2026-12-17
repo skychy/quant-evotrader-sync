@@ -195,6 +195,63 @@ def _env_tag_str(env: str) -> str:
     return "🔵【模拟】" if env == "sim" else "🟢【实盘】"
 
 
+# ── EvoTrader v2 三档模式徽章（QQ 中文指令）──
+MODE_BADGE = {
+    "learn": "🧠 纯学习",
+    "sim": "🧪 模拟盘测试",
+    "live": "🔒 实盘交易",
+}
+
+
+def mode_badge(simple_mode: str) -> str:
+    """档位徽章：learn→🧠 纯学习 / sim→🧪 模拟盘测试 / live→🔒 实盘交易。"""
+    return MODE_BADGE.get(str(simple_mode or "").strip().lower(), "🧠 纯学习")
+
+
+def card_mode_md(*, mode: str = "learn", raw_mode: str = "",
+                 ok: bool = True, footer_hint: str = "") -> dict:
+    """EvoTrader 档位查询卡：顶部徽章 + 数字快捷（实盘不放数字防误触）。"""
+    badge = mode_badge(mode)
+    if footer_hint is None or footer_hint == "":
+        footer_hint = "回复：1 切纯学习 ｜ 2 切模拟盘"
+    bullets = [f"当前档位：{badge}"]
+    if raw_mode:
+        bullets.append(f"引擎原始模式：{raw_mode}")
+    if not ok:
+        summary = "无法连接进化引擎 8777，请稍后重试。"
+    else:
+        summary = "EvoTrader 三档模式：纯学习 / 模拟盘测试 / 实盘交易。"
+    return build_md_card(title=f"{badge} · 当前档位", summary_quote=summary,
+                         bullets=bullets, footer_hint=footer_hint)
+
+
+def card_mode_receipt_md(*, mode: str, ok: bool = True, detail: str = "") -> dict:
+    """档位切换回执卡（纯学习/模拟盘直切）。"""
+    badge = mode_badge(mode)
+    icon = "✅" if ok else "❌"
+    bullets = []
+    if mode == "sim":
+        bullets.append("该档仅向 8788 模拟盘推策略，不动真钱。")
+    elif mode == "learn":
+        bullets.append("该档后台仅回测进化，不向任何盘下单。")
+    if detail:
+        bullets.append(detail)
+    return build_md_card(title=f"{icon} 切换档位", summary_quote=f"目标档位：{badge}",
+                         bullets=bullets, footer_hint="回复 模式 查看当前档位")
+
+
+def card_live_warn_md(*, pin: str, ttl_sec: float = 30.0) -> dict:
+    """实盘模式高危拦截卡：红色警示 + 4 位随机确认码（30 秒有效）。"""
+    return build_md_card(
+        title="🚨 实盘模式 · 高危拦截",
+        summary_quote="默认拒绝直接切换到实盘档，需管理员二次确认。",
+        bullets=[f"请在 **{ttl_sec:.0f} 秒**内精准回复确认码：**{pin}**",
+                 "仅管理员本人回复有效，输入错误或不回复自动失效",
+                 "即便切换成功，实盘下单仍受 8787 总开关"
+                 "（dry_run=true / strategy_enabled=false / 硬风控）双重保护"],
+        footer_hint="回复该 4 位数字执行，回复其他内容中止")
+
+
 def card_status_md(*, state: dict, ladder: dict | None = None,
                    strategies: dict | None = None, env: str = "sim") -> dict:
     """1. 账户概览与战报卡：环境徽章 + 权益/棘轮引用块 + 胜率/槽位/信号列表。"""
@@ -308,9 +365,10 @@ def card_risk_md(*, title: str, detail: str, env: str = "sim",
 
 
 def card_evo_md(*, strategy_name: str, principle: str, metrics: dict,
-                env: str = "sim") -> dict:
-    """5. 进化策略推荐卡：中文原理解释 + 样本外指标。"""
+                env: str = "sim", mode: str = "") -> dict:
+    """5. 进化策略推荐卡：顶部档位徽章 + 中文原理 + 样本外指标。"""
     tag = _env_tag_str(env)
+    badge = mode_badge(mode) if mode else ""
     win = float(metrics.get("win_rate") or 0) * 100
     payoff = float(metrics.get("payoff_ratio") or metrics.get("payoff") or 0)
     sharpe = float(metrics.get("sharpe") or 0)
@@ -325,6 +383,8 @@ def card_evo_md(*, strategy_name: str, principle: str, metrics: dict,
         _btn("✅ 晋升至实盘", ACT_PROMOTE, strategy_name),
         _btn("📝 查看详情", ACT_DETAIL, strategy_name),
     ]
+    if badge:
+        bullets.insert(0, f"当前档位：{badge}")
     return build_md_card(title=f"进化优胜策略 {strategy_name}", env_tag=tag,
                          summary_quote=principle, bullets=bullets,
                          buttons=buttons,

@@ -377,6 +377,9 @@ class CommandProcessor:
     """
 
     agent_url: str
+    # EvoTrader v2（8777）模式控制接口地址：GET /api/evolve/status、POST /api/evolve/mode。
+    # 默认指向局域网可达地址；与本盘（8787/8787）的 /api/command 完全隔离，避免触碰实盘总开关。
+    evolve_url: str = "http://192.168.1.101:8777"
     token: str = ""
     admin_openids: list[str] = field(default_factory=list)
     owner_openids: list[str] = field(default_factory=list)
@@ -384,6 +387,8 @@ class CommandProcessor:
     _pending: dict[str, dict[str, Any]] = field(default_factory=dict)
     # 数字快捷接力：{openid: (expire, route_cmd)}
     _relay: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # 数字快捷分路（同一用户不同数字跳不同指令）：{openid: (expire, {"1": cmd, "2": cmd})}
+    _relay_map: dict[str, tuple[float, dict[str, str]]] = field(default_factory=dict)
     # 4 位 PIN 确认：{pin: {cmd,payload,expire,summary,openid}}
     _pin: dict[str, dict[str, Any]] = field(default_factory=dict)
     # 55 分钟被动窗口配额保护
@@ -395,6 +400,7 @@ class CommandProcessor:
 
     def __post_init__(self) -> None:
         self.agent_url = self.agent_url.rstrip("/")
+        self.evolve_url = (self.evolve_url or "http://192.168.1.101:8777").rstrip("/")
         self.admin_openids = parse_openids(",".join(self.admin_openids))
         self.owner_openids = parse_openids(",".join(self.owner_openids))
 
@@ -404,6 +410,21 @@ class CommandProcessor:
         if not openid or not route_cmd:
             return
         self._relay[openid] = (time.time() + float(ttl), route_cmd)
+
+    def set_relay_map(self, openid: str, mapping: dict[str, str], ttl: float = 60.0) -> None:
+        """登记按数字分路的快捷路由（如 1→纯学习、2→模拟盘，实盘不放数字防误触）。"""
+        if not openid or not mapping:
+            return
+        self._relay_map[openid] = (time.time() + float(ttl), dict(mapping))
+
+    def pop_relay_for(self, openid: str, digit: str) -> str | None:
+        """按数字读取并消费分路路由；未命中则回退旧的单路由；过期返回 None。"""
+        item = self._relay_map.pop(openid, None)
+        if item:
+            expire, mapping = item
+            if time.time() <= expire and digit in mapping:
+                return mapping[digit]
+        return self.pop_relay(openid)
 
     def pop_relay(self, openid: str) -> str | None:
         """读取并消费该管理员的快捷路由；过期返回 None。"""
@@ -452,6 +473,15 @@ class CommandProcessor:
             return "确认码已过期，请重新发起指令。"
         cmd = item["cmd"]
         payload = item["payload"]
+        # 实盘模式切换：PIN 通过后直接写 8777 的 evolve mode（不经过 8787 的 /api/command）
+        if cmd == "evo_live_mode":
+            ok, info = self.evo_switch_mode("live")
+            badge = self.MODE_BADGE.get("live", "🔒 实盘交易")
+            if ok:
+                return (f"✅ 已切换到 {badge}\n"
+                        f"8777 当前档位：{info}\n"
+                        "提示：实盘下单仍受 8787 总开关（dry_run / strategy_enabled / 硬风控）双重保护。")
+            return f"❌ 实盘模式切换失败：{info}"
         try:
             first = self.post("/api/command", {"cmd": cmd, "payload": payload,
                                                "confirmed": True})
@@ -533,6 +563,70 @@ class CommandProcessor:
             headers={"Content-Type": "application/json", **self._headers()}, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    # ------------------------------------------------ 8777 三档模式（EvoTrader v2）------------------------------------------------
+    # 档位语义映射：QQ 侧 simple_mode(learn/sim/live) → evolve 引擎 mode(learning/paper/live)。
+    #  - learn → learning：后台仅回测进化，不向任何盘下单
+    #  - sim   → paper   ：仅向 8788 模拟盘推策略（confirm=PAPER），不动真钱
+    #  - live  → live    ：需 confirm=LIVE + 配置级 live_enabled=true；另受 8787 总开关双重保护
+    MODE_TO_EVOLVE = {"learn": "learning", "sim": "paper", "live": "live"}
+    EVOLVE_TO_MODE = {"learning": "learn", "paper": "sim", "live": "live"}
+    MODE_BADGE = {
+        "learn": "🧠 纯学习",
+        "sim": "🧪 模拟盘测试",
+        "live": "🔒 实盘交易",
+    }
+
+    def _evo_get(self, path: str) -> dict:
+        req = urllib.request.Request(self.evolve_url + path, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _evo_post(self, path: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            self.evolve_url + path,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", **self._headers()}, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def evo_current_mode(self) -> tuple[str, str, bool]:
+        """读取 8777 当前档位。返回 (simple_mode, 原始 mode, 查询是否成功)。"""
+        try:
+            data = self._evo_get("/api/evolve/status")
+            raw = str(data.get("mode") or "learning").strip().lower()
+            return self.EVOLVE_TO_MODE.get(raw, "learn"), raw, True
+        except Exception:  # noqa: BLE001
+            return "learn", "", False
+
+    def evo_switch_mode(self, simple_mode: str) -> tuple[bool, str]:
+        """把 8777 切到目标档位。返回 (是否成功, 说明文本)。
+
+        仅向 8777 的 /api/evolve/mode 写入，绝不触碰 8787/8788 的 state/dry_run/strategy_enabled。
+        """
+        target = str(simple_mode or "").strip().lower()
+        evolve_mode = self.MODE_TO_EVOLVE.get(target)
+        if not evolve_mode:
+            return False, "未知档位，仅支持 learn/sim/live。"
+        body: dict[str, Any] = {"mode": evolve_mode}
+        if evolve_mode == "paper":
+            body["confirm"] = "PAPER"
+        elif evolve_mode == "live":
+            body["confirm"] = "LIVE"
+        try:
+            data = self._evo_post("/api/evolve/mode", body)
+            if data.get("ok"):
+                return True, data.get("mode", evolve_mode)
+            return False, str(data.get("error") or data.get("message") or "切换失败")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            return False, f"8777 返回 HTTP {exc.code} {detail}".strip()
+        except Exception as exc:  # noqa: BLE001
+            return False, f"连接 8777 失败：{exc}"
 
     def _confirm(self, cmd: str, payload: dict, summary: str) -> str:
         code = f"{random.randint(0, 9999):04d}"
@@ -763,10 +857,54 @@ class CommandProcessor:
             raise ValueError("当前没有槽位")
         raise ValueError("多槽位模式必须指定槽位")
 
+    def _cmd_mode(self, openid: str = "") -> str:
+        """模式查询：返回 8777 当前档位 + 数字快捷提示（实盘不放进快捷数字防误触）。"""
+        mode, raw, ok = self.evo_current_mode()
+        badge = self.MODE_BADGE.get(mode, "🧠 纯学习")
+        # 数字快捷分路：1→纯学习、2→模拟盘；刻意不把实盘放进数字防误触
+        if openid:
+            self.set_relay_map(openid, {"1": "纯学习", "2": "模拟盘"},
+                               ttl=float(getattr(self, "numeric_relay_sec", 60.0) or 60.0))
+        if not ok:
+            return (f"{badge} · 模式查询失败\n"
+                    "无法连接进化引擎 8777，请稍后重试。\n"
+                    "回复：1 切纯学习 ｜ 2 切模拟盘")
+        return (f"{badge} · 当前 EvoTrader 档位\n"
+                f"当前档位：{badge}（{mode}）\n"
+                f"引擎原始模式：{raw or '-'}\n"
+                "回复：1 切纯学习 ｜ 2 切模拟盘")
+
+    def _cmd_mode_switch(self, target: str, openid: str = "") -> str:
+        """纯学习 / 模拟盘直切（低危，管理员可执行）。"""
+        if target not in ("learn", "sim"):
+            return "不支持的档位直切。"
+        ok, info = self.evo_switch_mode(target)
+        badge = self.MODE_BADGE.get(target, "")
+        if ok:
+            extra = ("该档仅向 8788 模拟盘推策略，不动真钱。" if target == "sim"
+                     else "该档后台仅回测进化，不向任何盘下单。")
+            return (f"✅ 已切换到 {badge}\n8777 当前档位：{info}\n{extra}")
+        return f"❌ 切换到 {badge} 失败：{info}"
+
+    def _cmd_live_guard(self, openid: str) -> str:
+        """实盘模式高危拦截：默认拒绝，生成 30 秒有效的 4 位随机确认码。"""
+        pin = self._pin_begin("evo_live_mode", {"mode": "live"},
+                              "🚨 实盘交易模式：默认拒绝直接切换。",
+                              openid=openid, ttl=float(getattr(self, "pin_ttl_sec", 30.0) or 30.0))
+        return (pin + "\n"
+                "仅管理员精准回复该 4 位数字才会切换到实盘档；\n"
+                "即便切换成功，实盘下单仍受 8787 总开关"
+                "（dry_run=true / strategy_enabled=false / 硬风控）双重保护。")
+
     @staticmethod
     def help() -> str:
         return (
             "🤖 QQ 机器人指令（纯中文免斜杠，/命令 亦兼容）：\n"
+            "【模式】EvoTrader 三档（8777）\n"
+            "模式 / 当前模式 — 查询当前档位（回复1切纯学习｜2切模拟盘）\n"
+            "纯学习 / 切纯学习 / 仅学习 — 仅回测进化，不下单\n"
+            "模拟盘 / 模拟测试 — 仅向 8788 模拟盘推策略，不动真钱\n"
+            "实盘模式 — 高危！需管理员 4 位确认码，仍受 8787 总开关保护\n"
             "【查看】\n"
             "状态 / 战报 — 权益·棘轮轮次·槽位·最新信号\n"
             "持仓 / 单子 — 币种/方向/均价/浮盈/R倍数/止损位\n"
@@ -795,8 +933,9 @@ class CommandProcessor:
             return self.help()
         admin = self._is_admin(openid)
         # ── 数字快捷接力：卡片底部「回复 1/2/3」，60 秒内自动路由 ──
+        # 模式卡片按数字分路（1→纯学习/2→模拟盘）；其余卡片仍走单路由
         if text in ("1", "2", "3") and admin:
-            route = self.pop_relay(openid)
+            route = self.pop_relay_for(openid, text)
             if route:
                 return self.handle(route, openid)
         # ── 4 位 PIN 精准回复（高危操作二次确认）──
@@ -812,6 +951,21 @@ class CommandProcessor:
             low = text.lower()
             if low in ("帮助", "菜单", "help", "/help", "？", "?"):
                 return self.help()
+            # ── EvoTrader 三档模式（8777）──
+            # 模式查询（实盘不放进数字快捷，防误触）
+            if low in ("模式", "当前模式", "当前档位", "档位", "/mode"):
+                return self._cmd_mode(openid)
+            # 纯学习（低危直切）
+            if low in ("纯学习", "切纯学习", "仅学习", "学习模式", "learn"):
+                return self._cmd_mode_switch("learn", openid)
+            # 模拟盘测试（低危直切）
+            if low in ("模拟盘", "模拟测试", "切模拟盘", "模拟盘测试", "切模拟测试", "sim"):
+                return self._cmd_mode_switch("sim", openid)
+            # 实盘模式（高危拦截：默认拒绝 + 4 位 PIN，仅管理员可发起）
+            if low in ("实盘模式", "切实盘", "实盘交易", "切实盘", "live"):
+                if not admin:
+                    return "⛔ 实盘模式切换仅限管理员操作。"
+                return self._cmd_live_guard(openid)
             # 状态 / 战报
             if low in ("/status", "状态", "战报", "账户战报", "账户", "状态战报"):
                 return self._cmd_status()
