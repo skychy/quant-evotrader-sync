@@ -42,6 +42,18 @@ LIVE_CONFIRM_WORD = "LIVE"
 PAPER_CONFIRM_WORD = "PAPER"
 
 
+def _plain_snapshot(obj) -> dict:
+    """把 broker 返回的持仓/成交对象收敛成可 JSON 序列化的 dict（只读）。"""
+    if isinstance(obj, dict):
+        return {str(k): v for k, v in obj.items()
+                if isinstance(v, (str, int, float, bool, type(None)))}
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict):
+        return {str(k): v for k, v in d.items()
+                if isinstance(v, (str, int, float, bool, type(None)))}
+    return {"raw": str(obj)[:200]}
+
+
 class ModeError(RuntimeError):
     pass
 
@@ -1140,11 +1152,76 @@ class EvolutionEngine:
                 "return_pct": round((equity / float(cfg.initial_equity) - 1.0) * 100.0, 4),
                 "trades": trades, "n_trades": len(trades)}
 
+    def _paper_broker_step(self, top: dict, bars: list[dict]) -> tuple[list[dict], list[dict]]:
+        """paper 模拟盘下单：复用 _live_step 的信号→qty→place_market/close_position 逻辑。
+
+        前置双校验由 _paper_step 完成（mode=paper + env=sim + sandbox=true）。
+        本方法只以 confirm="" 调用 broker（绝不传 LIVE 确认词）；env=live 时上层已拦截。
+        返回 (本次订单事件列表含 broker 回执, 下单后 positions() 快照)。
+        """
+        from .backtest import _signals
+        sig = _signals(top["gene"], bars)
+        last_sig = sig[-1] if sig else 0
+        lv = self.cfg.live
+        events: list[dict] = []
+        sym = str(self._broker.symbol).upper()
+        positions = self._broker.positions()
+        open_pos = next((p for p in positions
+                         if str(getattr(p, "symbol", "") or "").upper() == sym), None)
+        side_txt = "long" if last_sig > 0 else ("short" if last_sig < 0 else "")
+        gene_name = top["gene"]["name"]
+
+        # 有持仓且信号反手 → 全平（不传 LIVE 确认词）
+        if open_pos is not None and side_txt:
+            p_side = str(getattr(open_pos, "side", "") or "").lower()
+            if (p_side == "long" and last_sig < 0) or (p_side == "short" and last_sig > 0):
+                result = self._broker.close_position(confirm="")
+                events.append({"action": "close_flip", "side": p_side,
+                               "gene": gene_name, "result": _plain_snapshot(result)})
+                self._emit("paper_order", generation=self.generation,
+                           action="close_flip", side=p_side, gene=gene_name)
+                open_pos = None
+
+        # 无持仓且新信号 → 开仓（权益只读同步自 8788；RiskGuard 在 broker 内强制）
+        if open_pos is None and side_txt:
+            price = float(bars[-1]["c"])
+            try:
+                from . import equity_sync as EQ
+                acct = EQ.account_snapshot(self.cfg.mode, sandbox=bool(lv.sandbox))
+                notional = EQ.effective_notional(
+                    self.cfg.mode, sandbox=bool(lv.sandbox),
+                    notional_usdt=float(lv.notional_usdt),
+                    max_notional_pct=float(lv.max_notional_pct),
+                    equity=acct.get("equity"))
+            except Exception:  # noqa: BLE001 - 同步失败回退固定名义额
+                notional = float(lv.notional_usdt)
+            qty = float(notional) / max(price, 1e-9)
+            result = self._broker.place_market(
+                "buy" if last_sig > 0 else "sell", qty,
+                client_id=f"evo-paper-{self.generation}",
+                price_hint=price, confirm="")
+            events.append({"action": "open", "side": side_txt,
+                           "qty": round(qty, 6), "price": price,
+                           "signal": last_sig, "gene": gene_name,
+                           "result": _plain_snapshot(result)})
+            self._emit("paper_order", generation=self.generation,
+                       action="open", side=side_txt, qty=round(qty, 6), gene=gene_name)
+
+        positions_snap = [_plain_snapshot(p) for p in self._broker.positions()]
+        return events, positions_snap
+
     def _paper_step(self, top: dict) -> None:
-        """paper 模式：在最新行情上按回测规则做纸面成交推演并记账（不下单）。"""
+        """paper 模式：本地纸面推演 + 复用 broker 在 api-sim 真实下单并回传成交。
+
+        安全双校验（缺一不可，任一不满足只做本地推演、绝不调用下单接口）：
+          1) self.cfg.mode == "paper"；
+          2) broker.available 且 broker.env == "sim"（sandbox=true）。
+        绝不进入 env=live 分支、绝不传 LIVE 确认词、绝不触碰 8787 实盘、
+        绝不写 8788 state.json（下单经 broker 走 api-sim，账本只写本地）。
+        """
         bars = self._latest_bars(300)
         if len(bars) < 30:
-            log.warning("paper 纸面推演跳过：最新行情不足 30 根")
+            log.warning("paper 跳过：最新行情不足 30 根")
             return
         try:
             fwd = self._paper_forward(top["gene"], bars)
@@ -1152,22 +1229,58 @@ class EvolutionEngine:
             log.warning("paper 纸面推演失败（跳过记账）：%s", exc)
             return
         wins = sum(1 for t in fwd["trades"] if t["pnl"] > 0)
+
+        broker = self._broker
+        env = str(getattr(broker, "env", "") or "").strip().lower()
+        paper_ok = (str(self.cfg.mode).strip().lower() == "paper"
+                    and broker is not None and broker.available
+                    and bool(self.cfg.live.sandbox)
+                    and env == "sim")
+        orders: list[dict] = []
+        positions_snap: list[dict] = []
+        if paper_ok:
+            try:
+                orders, positions_snap = self._paper_broker_step(top, bars)
+            except Exception as exc:  # noqa: BLE001 - 下单失败只记录，不崩主循环
+                log.warning("paper 模拟盘下单失败（只记录不崩主循环）：%s", exc)
+                self._emit("paper_order_error", generation=self.generation,
+                           error=str(exc)[:160])
+        else:
+            log.warning("paper 模拟盘下单跳过（双校验未通过）：mode=%s env=%s "
+                        "available=%s sandbox=%s", self.cfg.mode, env or "none",
+                        bool(broker and broker.available), bool(self.cfg.live.sandbox))
+            # 只读回读持仓供账本展示；不下单、不写任何账户状态。
+            if broker is not None and broker.available:
+                try:
+                    positions_snap = [_plain_snapshot(p) for p in broker.positions()]
+                except Exception:  # noqa: BLE001
+                    positions_snap = []
+
         record = {
             "ts": int(time.time()),
             "generation": self.generation,
             "gene": top["gene"]["name"],
-            "kind": "paper_trade",            # 由 paper_replay 升级为真实纸面成交
+            "kind": "paper_trade",
             "equity": fwd["equity"],
             "return_pct": fwd["return_pct"],
             "n_trades": fwd["n_trades"],
             "win_rate_pct": round(wins / fwd["n_trades"] * 100.0, 2) if fwd["n_trades"] else 0.0,
             "trades": fwd["trades"][-5:],
             "bars": len(bars),
-            "note": "最新行情纸面成交推演（规则与回测一致），未触达交易所",
+            "note": "本地纸面推演 + api-sim 真实下单回执（双校验通过时）",
+            "broker": {
+                "env": env,
+                "mode": str(self.cfg.mode),
+                "eligible": paper_ok,
+                "sandbox": bool(self.cfg.live.sandbox),
+                "orders": orders,
+                "positions": positions_snap,
+            },
         }
         store.append_paper(self.workdir, record)
-        log.info("paper 纸面成交推演完成：%s 收益 %s%%（%d 笔）",
-                 top["gene"]["name"], fwd["return_pct"], fwd["n_trades"])
+        log.info("paper 记账完成：%s 推演收益 %s%%（%d 笔）真实下单=%s 订单=%d",
+                 top["gene"]["name"], fwd["return_pct"], fwd["n_trades"],
+                 paper_ok, len(orders))
 
     def _live_step(self, top: dict) -> None:
         """live 模式：冠军策略在最新信号上通过控制台 broker 真实下单。
