@@ -138,7 +138,7 @@
       orderState.textContent = "当前：🧠 纯学习 · 不下单（纸面推演仅在 paper 档启用）";
       orderOn.disabled = true;
     } else if (mode === "paper") {
-      orderState.textContent = "当前：🧪 模拟盘测试 · paper 纸面成交（不真实下单）";
+      orderState.textContent = "当前：🧪 模拟盘测试 · paper 模拟盘真实下单（api-sim，免 LIVE 确认词）";
       orderOn.disabled = true;
     } else {
       orderState.textContent = "当前：🔒 实盘交易 · live 真实下单（需确认词 LIVE + broker 可用）";
