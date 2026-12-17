@@ -82,6 +82,94 @@ h1 { font-size: 15px; font-weight: 650; margin: 0; }
 }
 @media (min-width: 1440px) { .risk-banner { margin-left: auto; margin-right: auto; } }
 
+/* ---------- 顶部三档切换器 ---------- */
+.mode-dock {
+  margin: 16px 24px 0; padding: 16px 18px; border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(94, 234, 212, 0.06), var(--surface));
+  border: 1px solid var(--line); box-shadow: var(--shadow); max-width: 1360px;
+}
+@media (min-width: 1440px) { .mode-dock { margin-left: auto; margin-right: auto; } }
+.dock-badge-wrap {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.dock-badge {
+  font-size: 17px; font-weight: 700; padding: 6px 16px; border-radius: 999px;
+  letter-spacing: .3px; border: 1px solid transparent;
+}
+.dock-desc { font-size: 13px; color: var(--text-dim); }
+.tier-switch {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+}
+.tier-btn {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 52px; padding: 8px 12px; border-radius: 10px; cursor: pointer;
+  background: var(--bg); border: 1px solid var(--line); color: var(--text);
+  font-size: 15px; font-weight: 650; transition: .15s ease; flex-wrap: wrap;
+}
+.tier-btn:hover { border-color: var(--brand); background: var(--brand-soft); }
+.tier-btn.active { border-color: var(--brand); background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand); }
+.tier-emoji { font-size: 20px; line-height: 1; }
+.tier-name { white-space: nowrap; }
+.tier-tag {
+  font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
+  background: var(--line-soft); color: var(--text-dim);
+}
+.tier-btn[data-mode="learning"] .tier-tag { background: #e7f6ed; color: #1a7a4c; }
+.tier-btn[data-mode="paper"] .tier-tag { background: var(--brand-soft); color: var(--brand); }
+.tier-live { border-color: rgba(255, 92, 122, 0.35); }
+.tier-live .tier-tag { background: var(--err-soft); color: var(--down); }
+.tier-live:hover { border-color: var(--down); background: var(--err-soft); }
+.tier-live.active { border-color: var(--down); background: var(--err-soft); box-shadow: inset 0 0 0 1px var(--down); }
+.dock-badge.badge-live { background: var(--err-soft); color: var(--down); border-color: var(--down); }
+.dock-hint { margin: 10px 0 0; font-size: 12px; color: var(--text-faint); text-align: center; }
+
+/* ---------- 实盘高危确认弹窗 ---------- */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 100; display: grid; place-items: center;
+  background: rgba(0, 0, 0, .72); padding: 16px;
+}
+.modal-box {
+  position: relative; width: min(520px, 100%); padding: 24px;
+  border-radius: 14px; background: var(--dk-bg); border: 1px solid var(--line);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .6);
+}
+.modal-box.danger { border-color: var(--down); box-shadow: 0 0 0 1px rgba(255, 92, 122, .35), 0 16px 48px rgba(0, 0, 0, .6); }
+.modal-x {
+  position: absolute; top: 10px; right: 14px; background: none; border: none;
+  color: var(--text-dim); font-size: 26px; cursor: pointer; line-height: 1;
+}
+.modal-x:hover { color: var(--text); }
+.modal-alert {
+  display: inline-block; font-size: 13px; font-weight: 700; color: #fff;
+  background: var(--down); padding: 4px 12px; border-radius: 999px; margin-bottom: 12px;
+}
+.modal-box h2 { margin: 0 0 8px; font-size: 18px; }
+.modal-lead { font-size: 13px; color: var(--text-dim); line-height: 1.6; margin: 0 0 16px; }
+.modal-lead b { color: var(--down); }
+.pin-box {
+  background: var(--dk-panel); border: 1px dashed var(--dk-line);
+  border-radius: 10px; padding: 14px; text-align: center; margin-bottom: 14px;
+}
+.pin-box p { margin: 0 0 8px; font-size: 13px; color: var(--dk-text); }
+.pin-code {
+  font-size: 30px; font-weight: 700; letter-spacing: 8px; color: var(--warn);
+  margin: 6px 0;
+}
+.pin-countdown { font-size: 12px !important; color: var(--dk-dim) !important; }
+.pin-countdown b { color: var(--down); }
+.pin-input {
+  width: 100%; text-align: center; font-size: 18px !important; letter-spacing: 6px;
+  margin-top: 6px; background: var(--bg);
+}
+.pin-error { color: var(--down) !important; font-size: 12px !important; margin: 8px 0 0 !important; }
+.guard-note {
+  font-size: 12px; color: var(--text-dim); line-height: 1.6;
+  background: var(--brand-soft); border-left: 3px solid var(--brand);
+  padding: 8px 12px; border-radius: 0 8px 8px 0; margin-bottom: 18px;
+}
+.guard-note b { color: var(--brand); }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+
 /* ---------- 布局 ---------- */
 .layout {
   display: grid; gap: 16px; padding: 16px 24px 8px;
@@ -408,6 +496,9 @@ tbody tr:hover td { background: var(--surface); }
   .console-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .topbar { padding: 12px 16px; }
   .risk-banner { margin: 12px 16px 0; }
+  .mode-dock { margin: 12px 16px 0; padding: 14px; }
+  .tier-switch { grid-template-columns: 1fr; }
+  .tier-btn { min-height: 46px; }
   .btn { min-height: 44px; }
   .btn.mini { min-height: 32px; padding: 3px 9px; }
 }

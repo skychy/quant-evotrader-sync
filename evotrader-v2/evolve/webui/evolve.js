@@ -93,11 +93,17 @@
     return d.toLocaleString("zh-CN", { hour12: false });
   }
 
-  var MODE_LABEL = { learning: "学习模式", paper: "纸面成交", live: "实盘下单" };
+  var MODE_LABEL = { learning: "🧠 纯学习", paper: "🧪 模拟盘测试", live: "🔒 实盘交易" };
   var MODE_BANNER = {
-    learning: "当前为学习模式：只使用历史/公开行情做回测与进化，不产生任何订单。",
-    paper: "当前为纸面成交：冠军策略在最新行情上按回测规则模拟成交并记账，不下单、不触达交易所。",
-    live: "当前为实盘模式（需双重批准）：冠军策略按最新信号通过控制台 broker 真实下单。"
+    learning: "当前：纯学习 — 后台持续进化与纸面回测，不向任何盘下单。",
+    paper: "当前：模拟盘测试 — 最优策略推至 8788 模拟盘验证，不动真钱。",
+    live: "当前：实盘交易 — 冠军策略按最新信号真实下单（仍受 8787 总开关保护）。"
+  };
+  // 顶部三档切换器：档位 → 徽章文案 / 一句话白话说明
+  var MODE_META = {
+    learning: { badge: "当前：🧠 纯学习", desc: "仅在后台进化攒策略，不对外下单" },
+    paper:    { badge: "当前：🧪 模拟盘测试", desc: "最优策略推到 8788 模拟盘，不动真钱" },
+    live:     { badge: "当前：🔒 实盘交易", desc: "策略可真实下单，仍受 8787 双重开关保护" }
   };
   var PHASE_LABEL = {
     idle: "空闲", running: "运行中", stopping: "停止中…", stopped: "已停止"
@@ -109,6 +115,17 @@
     badge.className = "badge badge-" + mode;
     badge.textContent = MODE_LABEL[mode] || mode;
     $("risk-banner").textContent = MODE_BANNER[mode] || "";
+    // 顶部三档切换器：大号徽章 + 一句话说明 + 当前档高亮
+    var meta = MODE_META[mode] || { badge: "当前：" + mode, desc: "" };
+    $("mode-dock-badge").textContent = meta.badge;
+    $("mode-dock-badge").className = "dock-badge badge-" + mode;
+    $("mode-dock-desc").textContent = meta.desc;
+    ["learning", "paper", "live"].forEach(function (m) {
+      var btn = $("tier-" + m);
+      if (!btn) return;
+      btn.classList.toggle("active", m === mode);
+      btn.setAttribute("aria-pressed", m === mode ? "true" : "false");
+    });
   }
 
   function geneText(champion) {
@@ -358,7 +375,6 @@
   }
 
   /* ---------------- 状态 / 表单 ---------------- */
-  var modeSeeded = false;
   var llmTouched = false;
   var dataTouched = false;
   var liveTouched = false;
@@ -437,10 +453,6 @@
 
   function renderStatus(st) {
     applyMode(st.mode);
-    if (!modeSeeded) {
-      $("sel-mode").value = st.mode;
-      modeSeeded = true;
-    }
     $("st-phase").textContent = PHASE_LABEL[st.phase] || st.phase || "-";
     $("st-gen").textContent = st.generation;
     $("st-best").textContent = fmt(st.best_fitness, 3);
@@ -1117,19 +1129,92 @@
       });
   });
 
-  $("btn-mode").addEventListener("click", function () {
-    var mode = $("sel-mode").value;
-    var confirmText = $("in-confirm").value.trim();
-    api("/api/evolve/mode", {
-      method: "POST",
-      body: JSON.stringify({ mode: mode, confirm: confirmText })
-    }).then(function () {
-      $("in-confirm").value = "";
+  /* ---------------- 顶部三档切换器 ---------------- */
+  function showSwitchError(msg) {
+    $("st-error").textContent = "切换失败：" + msg;
+    $("st-error").classList.remove("hidden");
+  }
+  function hideSwitchError() {
+    $("st-error").classList.add("hidden");
+    $("st-error").textContent = "";
+  }
+  // 直接切换（learning 无需确认词；paper 后端要求 confirm=PAPER）
+  function switchMode(mode, confirm) {
+    hideSwitchError();
+    var body = { mode: mode };
+    if (confirm) body.confirm = confirm;
+    return api("/api/evolve/mode", {
+      method: "POST", body: JSON.stringify(body)
+    }).then(function (d) {
+      if (d && d.ok === false) throw new Error(d.error || "后端拒绝切换");
       refreshAll();
+      return d;
     }).catch(function (e) {
-      $("st-error").textContent = "切换失败：" + e.message;
-      $("st-error").classList.remove("hidden");
+      showSwitchError(e.message);
+      throw e;
     });
+  }
+
+  $("tier-learning").addEventListener("click", function () {
+    switchMode("learning").catch(function () {});
+  });
+  $("tier-paper").addEventListener("click", function () {
+    switchMode("paper", "PAPER").catch(function () {});
+  });
+
+  // 实盘档：默认上锁，必须过 4 位随机码（30 秒有效）才可提交
+  var LIVE_PIN = { code: "", expire: 0, timer: null };
+  function randomPin4() {
+    // 用 crypto 安全随机；不可用时退化为 Math.random
+    try {
+      var arr = new Uint32Array(1);
+      (window.crypto || window.msCrypto).getRandomValues(arr);
+      return String(arr[0] % 10000).padStart(4, "0");
+    } catch (e) {
+      return String(Math.floor(Math.random() * 10000)).padStart(4, "0");
+    }
+  }
+  function openLiveModal() {
+    LIVE_PIN.code = randomPin4();
+    LIVE_PIN.expire = Date.now() + 30000;
+    $("live-pin-code").textContent = LIVE_PIN.code;
+    $("live-pin-input").value = "";
+    $("live-pin-ttl").textContent = "30";
+    $("live-pin-error").classList.add("hidden");
+    $("live-modal").classList.remove("hidden");
+    if (LIVE_PIN.timer) clearInterval(LIVE_PIN.timer);
+    LIVE_PIN.timer = setInterval(function () {
+      var left = Math.max(0, Math.ceil((LIVE_PIN.expire - Date.now()) / 1000));
+      $("live-pin-ttl").textContent = String(left);
+      if (left <= 0) closeLiveModal(); // 超时自动关闭，确认码作废
+    }, 1000);
+  }
+  function closeLiveModal() {
+    $("live-modal").classList.add("hidden");
+    if (LIVE_PIN.timer) { clearInterval(LIVE_PIN.timer); LIVE_PIN.timer = null; }
+    LIVE_PIN.code = "";
+    LIVE_PIN.expire = 0;
+  }
+  function submitLive() {
+    var pinErr = $("live-pin-error");
+    if (Date.now() > LIVE_PIN.expire) {
+      pinErr.textContent = "确认码已过期，请重新获取。";
+      pinErr.classList.remove("hidden"); return;
+    }
+    if (String($("live-pin-input").value).trim() !== LIVE_PIN.code) {
+      pinErr.textContent = "确认码不正确，请核对后重试。";
+      pinErr.classList.remove("hidden"); return;
+    }
+    closeLiveModal();
+    // 前端 PIN 通过后，提交后端要求的确认词 LIVE（真正的双重批准在后端 + 8787 总开关）
+    switchMode("live", "LIVE").catch(function () {});
+  }
+  $("tier-live").addEventListener("click", openLiveModal);
+  $("live-modal-x").addEventListener("click", closeLiveModal);
+  $("live-modal-cancel").addEventListener("click", closeLiveModal);
+  $("live-modal-confirm").addEventListener("click", submitLive);
+  $("live-pin-input").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") submitLive();
   });
 
   /* ---------------- 大模型（在线端点/Key/分级模型已收口到个人中心） ---------------- */

@@ -26,6 +26,26 @@
     </div>
   </header>
 
+  <!-- 顶部三档大白话切换器 -->
+  <section class="mode-dock" id="mode-dock">
+    <div class="dock-badge-wrap">
+      <span id="mode-dock-badge" class="dock-badge badge-learning">当前：🧠 纯学习</span>
+      <span id="mode-dock-desc" class="dock-desc">仅在后台进化攒策略，不对外下单</span>
+    </div>
+    <div class="tier-switch" role="group" aria-label="三档模式切换">
+      <button type="button" id="tier-learning" class="tier-btn" data-mode="learning">
+        <span class="tier-emoji">🧠</span><span class="tier-name">纯学习</span><span class="tier-tag">安全</span>
+      </button>
+      <button type="button" id="tier-paper" class="tier-btn" data-mode="paper">
+        <span class="tier-emoji">🧪</span><span class="tier-name">模拟盘测试</span><span class="tier-tag">推荐</span>
+      </button>
+      <button type="button" id="tier-live" class="tier-btn tier-live" data-mode="live">
+        <span class="tier-emoji">🔒</span><span class="tier-name">实盘交易</span><span class="tier-tag">上锁</span>
+      </button>
+    </div>
+    <p class="dock-hint">点上面任一档即可切换；实盘档默认上锁，需通过高危确认。</p>
+  </section>
+
   <div id="risk-banner" class="risk-banner">
     当前为学习模式：只使用历史/公开行情做回测与进化，不产生任何订单。
   </div>
@@ -70,17 +90,8 @@
         <button id="btn-stop" class="btn danger">停止</button>
       </div>
 
-      <h3>模式切换</h3>
-      <div class="row">
-        <select id="sel-mode">
-          <option value="learning">learning · 学习（默认，仅回测）</option>
-          <option value="paper">paper · 纸面成交（不下单）</option>
-          <option value="live">live · 实盘下单（需双重批准）</option>
-        </select>
-        <input id="in-confirm" placeholder="确认词 PAPER / LIVE" />
-        <button id="btn-mode" class="btn">切换</button>
-      </div>
-      <p class="hint">paper 按回测规则在最新行情做纸面成交并记账（不下单）；live 需配置 live_enabled=true 且 live.order_enabled=true，并经确认词 LIVE 双重批准后才会真实下单。默认为学习模式，任何下单默认关闭。</p>
+      <h3>下单配置</h3>
+      <p class="hint">模式切换已收口到页面顶部的三档切换器。默认为纯学习，任何下单默认关闭。</p>
 
       <details class="live-config-card">
         <summary><h3 class="summary-h3">下单配置（paper 纸面成交 / live 真实下单）</h3></summary>
@@ -324,6 +335,33 @@
   <footer class="foot">
     基因进化控制台 · LLM 生成/变异策略基因 → 回测 fitness → 逐代淘汰 · 默认不产生任何订单
   </footer>
+
+  <!-- 实盘高危确认弹窗（4 位随机码 + 30 秒有效） -->
+  <div id="live-modal" class="modal-mask hidden" role="dialog" aria-modal="true" aria-labelledby="live-modal-title">
+    <div class="modal-box danger">
+      <button id="live-modal-x" class="modal-x" type="button" aria-label="关闭">×</button>
+      <div class="modal-alert">🚨 高危操作 · 实盘交易</div>
+      <h2 id="live-modal-title">确认切换到实盘模式？</h2>
+      <p class="modal-lead">实盘模式下，冠军策略会按最新信号<b>真实下单、动用真钱</b>。请务必确认你已了解风险。</p>
+      <div class="pin-box">
+        <p>请在 <b>30 秒内</b>输入下方 4 位确认码以继续：</p>
+        <div class="pin-code mono" id="live-pin-code">----</div>
+        <p class="pin-countdown">剩余 <b id="live-pin-ttl">30</b> 秒</p>
+        <input id="live-pin-input" class="pin-input mono" type="text" inputmode="numeric" maxlength="4"
+               autocomplete="off" placeholder="输入 4 位数字确认码" />
+        <p id="live-pin-error" class="pin-error hidden"></p>
+      </div>
+      <div class="guard-note">
+        🔒 双重保护：即便切到实盘档，下单仍受 <b>8787 实盘总开关</b>保护
+        （<span class="mono">dry_run=true</span> / <span class="mono">strategy_enabled=false</span> /
+        硬风控）。总开关未放行时，实盘不会产生任何真实订单。
+      </div>
+      <div class="modal-actions">
+        <button id="live-modal-cancel" class="btn ghost" type="button">取消</button>
+        <button id="live-modal-confirm" class="btn danger" type="button">确认切换实盘</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/evolve/evolve.js"></script>
 </body>
