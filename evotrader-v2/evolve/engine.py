@@ -492,8 +492,9 @@ class EvolutionEngine:
 
     def _fit_cfg(self) -> BT.FitnessCfg:
         e = self.cfg.evolution
-        return BT.FitnessCfg(min_trades=e.min_trades, dd_penalty=e.dd_penalty,
-                             win_weight=e.win_weight)
+        return BT.FitnessCfg.for_mode(
+            self.cfg.mode, live_min_trades=e.min_trades,
+            dd_penalty=e.dd_penalty, win_weight=e.win_weight)
 
     def score_gene(self, gene: dict) -> dict:
         """在训练段回测得到 fitness，验证段结果只作展示（防止样本内自嗨）。
@@ -532,7 +533,10 @@ class EvolutionEngine:
         返回 {"passed": bool, "reason": str}。
         """
         ev = self.cfg.evolution
-        min_trades = int(getattr(ev, "valid_min_trades", 0) or ev.min_trades)
+        # 两档门槛：paper 跟随放宽后的 3 笔，live/learning 保持原 min_trades；
+        # valid_min_trades 若显式设置则仍优先覆盖。
+        base_min = self._fit_cfg().min_trades
+        min_trades = int(getattr(ev, "valid_min_trades", 0) or base_min)
         tol = float(getattr(ev, "valid_return_tolerance", 0.05))
         if not valid_m:
             return {"passed": False, "reason": "无验证段数据"}

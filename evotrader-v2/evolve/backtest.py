@@ -332,7 +332,29 @@ class FitnessCfg:
     # ── 「亏大赢小」硬红线 ──
     min_payoff_ratio: float = 1.6    # 平均盈亏比（|avg_win/avg_loss|）下限
     min_expectancy: float = 0.25     # 单笔数学期望下限
+    expectancy_strict: bool = False  # True = 期望须严格 > 下限；False = >= 下限（live 默认）
     max_single_loss_dd_ratio: float = 0.30  # 最大单笔亏损 / 总回撤 上限
+
+    @classmethod
+    def for_mode(cls, mode: str, *, live_min_trades: int = 6,
+                 **overrides) -> "FitnessCfg":
+        """按进化档位产出准入门槛（两档）。
+
+        - live/learning（实盘/学习）：盈亏比 >= 1.6、期望 >= 0.25、
+          交易 >= live_min_trades（原硬门槛不变）。
+        - paper（模拟盘试错）：盈亏比 >= 1.1、期望 > 0、交易 >= 3。
+
+        其余参数（权重等）由 overrides 覆盖；显式传入的门槛字段优先。
+        """
+        paper = str(mode).strip().lower() == "paper"
+        base: dict = dict(
+            min_trades=3 if paper else live_min_trades,
+            min_payoff_ratio=1.1 if paper else 1.6,
+            min_expectancy=0.0 if paper else 0.25,
+            expectancy_strict=paper,
+        )
+        base.update(overrides)
+        return cls(**base)
 
 
 def fitness(metrics: dict, cfg: FitnessCfg | None = None) -> float:
@@ -363,10 +385,13 @@ def fitness(metrics: dict, cfg: FitnessCfg | None = None) -> float:
         if payoff < cfg.min_payoff_ratio:
             return 0.0
 
-        # 红线 2：单笔数学期望 >= 0.25
+        # 红线 2：单笔数学期望（live >= 0.25；paper 严格 > 0）
         wr = float(metrics.get("win_rate_pct") or 0) / 100.0
         expectancy = wr * avg_win + (1 - wr) * avg_loss
-        if expectancy < cfg.min_expectancy:
+        if cfg.expectancy_strict:
+            if expectancy <= cfg.min_expectancy:
+                return 0.0
+        elif expectancy < cfg.min_expectancy:
             return 0.0
 
     # 红线 3：最大单笔亏损 <= 总回撤的 30%（严禁抗单基因入选）。
