@@ -141,7 +141,12 @@ def strip_prompt_noise(text: str) -> str:
 # Token 预算
 # --------------------------------------------------------------------------- #
 FAST_MAX_TOKENS = 350       # fast_model：高频快检，封顶
-REASONING_MAX_TOKENS = 1600  # reasoning_model：复盘/变异，封顶
+# reasoning_model：复盘/变异，封顶。Qwen3:14B 等思考模型会先消耗 reasoning
+# token，再用同一个 max_tokens 预算输出 content；1600 时实测会只输出半截
+# JSON 数组（如 `... "sizi`），被 extract_json 判为「JSON 解析失败」后
+# 主备双双失败 → rule_fallback → 进化每代 0 分。放宽到 4096 保证
+# 2 个完整基因对象能写完，且主 API 失败时仍有 LLMRouter 在线兜底。
+REASONING_MAX_TOKENS = 4096
 
 # 统一的输出约束，追加到 system / user 末尾
 OUTPUT_CONSTRAINT = (

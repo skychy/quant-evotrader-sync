@@ -1668,8 +1668,12 @@ class EvolutionEngine:
         if timeout_sec is not None:
             llm.timeout_sec = max(5, min(600, int(timeout_sec)))
         if max_tokens is not None:
-            # 省 Token：reasoning 槽位硬封顶 1600（不再允许拉到 16384）
-            llm.max_tokens = max(256, min(1600, int(max_tokens)))
+            # 与 token_guard.REASONING_MAX_TOKENS 保持一致：Qwen3:14B 等思考
+            # 模型先吃 reasoning token，1600 会把 content 截成半截 JSON 数组，
+            # 主备双双解析失败 → rule_fallback → 进化每代 0 分。
+            from . import token_guard as TG
+            llm.max_tokens = max(256, min(TG.REASONING_MAX_TOKENS,
+                                          int(max_tokens)))
         if enabled is not None:
             llm.enabled = bool(enabled)
         if generate_per_round is not None:

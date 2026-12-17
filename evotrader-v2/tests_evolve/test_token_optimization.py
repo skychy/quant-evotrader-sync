@@ -88,7 +88,9 @@ class TestPromptPrefix(unittest.TestCase):
 
     def test_t6_budget_constants(self):
         self.assertEqual(TG.FAST_MAX_TOKENS, 350)
-        self.assertEqual(TG.REASONING_MAX_TOKENS, 1600)
+        # 14B reasoning 会先消耗同一份预算，1600 会把 content 截成半截 JSON，
+        # 主备双双解析失败 → rule_fallback → 进化 0 分。放宽到 4096。
+        self.assertEqual(TG.REASONING_MAX_TOKENS, 4096)
         self.assertIn("仅输出合法 JSON", TG.OUTPUT_CONSTRAINT)
 
     def test_t6_night_window(self):

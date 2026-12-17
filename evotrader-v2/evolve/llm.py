@@ -310,9 +310,20 @@ class LLMRouter:
 
 
 def extract_json(text: str) -> dict | list:
-    """从正文里截取第一个 { 或 [ 到对应结尾，带最小修补。"""
+    """从正文里截取第一个 { 或 [ 到对应结尾，带最小修补。
+
+    思考模型（Qwen3:14B）在 max_tokens 用尽时常把 JSON 数组截断在半途，
+    例如 ``[{"name":"a",...},{"name":"b","entry":``。此时整体解析与
+    ``_repair`` 补括号都救不回来，但**前面已完整写出的基因对象仍然可用**。
+    本函数最后一步逐个抢救完整顶层元素，避免一次截断就退回 rule_fallback。
+    """
     if not text:
         raise LLMError("模型返回空内容")
+    from . import token_guard as TG
+    try:
+        text = TG.strip_prompt_noise(text)
+    except Exception:  # noqa: BLE001 - 归一化失败不影响后续解析
+        pass
     text = text.replace("```json", "```")
     starts = [(text.find("{"), "{", "}"), (text.find("["), "[", "]")]
     starts = [(i, o, c) for i, o, c in starts if i != -1]
@@ -327,7 +338,44 @@ def extract_json(text: str) -> dict | list:
             return json.loads(candidate)
         except json.JSONDecodeError:
             continue
+    salvaged = _salvage(frag, open_ch)
+    if salvaged is not None:
+        return salvaged
     raise LLMError(f"JSON 解析失败：{text[:200]}")
+
+
+def _salvage(frag: str, open_ch: str) -> dict | list | None:
+    """尾部截断时，逐个取出已完整写出的顶层 JSON 元素。
+
+    数组：跳过逗号/空白，用 raw_decode 依次取元素，遇到半截元素即停止；
+    对象：尝试从开头解析出一个完整对象（尾部说明文字/半截字段被忽略）。
+    至少拿到 1 个元素才算抢救成功，绝不返回空壳骗过调用方。
+    """
+    dec = json.JSONDecoder()
+    if open_ch == "[":
+        body = frag[1:]
+        out: list = []
+        i = 0
+        while i < len(body):
+            while i < len(body) and body[i] in " \t\r\n,":
+                i += 1
+            if i >= len(body) or body[i] == "]":
+                break
+            try:
+                obj, end = dec.raw_decode(body, i)
+            except (ValueError, json.JSONDecodeError, IndexError, TypeError):
+                # 尾部半截元素：保留前面已完整救回的对象，不要连坐丢弃
+                break
+            out.append(obj)
+            i = end
+        return out or None
+    if open_ch == "{":
+        try:
+            obj, _ = dec.raw_decode(frag, 0)
+            return obj
+        except (ValueError, json.JSONDecodeError, IndexError, TypeError):
+            return None
+    return None
 
 
 def _repair(frag: str, open_ch: str, close_ch: str) -> str:
