@@ -1347,6 +1347,33 @@ class Engine:
 
         if new.enabled and not ai_mod.api_key(new):
             self.alert("warn", "AI 复核已开启，但还没有 API Key — 打分时会降级为纯规则评分")
+
+        # 统一配置源广播：个人中心保存在线大模型配置后，best-effort 异步通知
+        # 8777 把「模型与通用非红线配置」同步到 8787/8788 的 yaml ai 段与
+        # evolve（主 LLM .11 + 在线兜底大模型）。绝不改写任何红线或 state.json，
+        # 也绝不因广播失败影响本次保存结果。
+        try:
+            import threading as _th
+            import urllib.request as _url
+            _api_cfg = getattr(self.cfg, "api", None)
+            _base = str(getattr(_api_cfg, "evolve_base_url", "") or
+                        "http://192.168.1.101:8777").rstrip("/")
+
+            def _broadcast():
+                try:
+                    req = _url.Request(_base + "/api/evolve/config_sync",
+                                       data=b"{}",
+                                       headers={"content-type": "application/json"},
+                                       method="POST")
+                    with _url.urlopen(req, timeout=10) as r:
+                        r.read()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("统一配置广播到 evolve 失败（不影响保存）：%s", exc)
+
+            _th.Thread(target=_broadcast, name="ai-config-broadcast",
+                       daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "ok": True,
             "key_changed": key_changed,

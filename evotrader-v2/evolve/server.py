@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import config as C
+from . import config_sync
 from . import llm_sync
 from .engine import EvolutionEngine, ModeError
 from .notify import build_notifier
@@ -170,9 +171,15 @@ def get_shared_engine(config_path: str | Path) -> EvolutionEngine:
         if _SHARED["engine"] is None or _SHARED["key"] != key:
             ensure_env_guard(workdir, env_kind, config_path)
             cfg = C.load_config(workdir)
-            # 统一配置源：启动时把个人中心 / /watch 的生效大模型配置
-            # 对齐并持久化到 evolve_config.json，防止回退到旧地址。
-            llm_sync.reconcile(cfg, main_config=config_path)
+            # 统一配置源：启动时把个人中心在线大模型配置（主 LLM .11 +
+            # 在线兜底大模型）对齐并持久化到 evolve_config.json，解锁历史
+            # 熔断，防止回退到 .12。只写 evolve 自身配置，不改任何 yaml。
+            try:
+                config_sync.sync_all(main_config=config_path, do_yaml=False)
+                cfg = C.load_config(workdir)   # 内存态与落盘保持一致
+            except Exception as exc:  # noqa: BLE001
+                log.warning("启动统一配置同步失败（沿用现有配置）：%s", exc)
+                llm_sync.reconcile(cfg, main_config=config_path)
             if not cfg.console.base_url:
                 cfg.console.base_url = _console_base_from_main_config(doc, env_kind)
             # 通知必须复用控制台真实主配置（sim：/etc/trade-agent/config-sim.yaml）。
@@ -295,6 +302,12 @@ def dispatch_post(engine: EvolutionEngine, path: str, body: dict) -> tuple[int, 
                 fallback_api_key=fb.get("api_key"),
                 fallback_timeout_sec=fb.get("timeout_sec"),
             )
+        if path == "/api/evolve/config_sync":
+            # 统一配置源广播：个人中心在线大模型 → 8787/8788 yaml ai 段 +
+            # 8777 evolve 主 LLM(.11) 与「在线兜底大模型」，并热更新/解锁熔断。
+            return 200, config_sync.sync_all(
+                main_config=getattr(engine, "_main_config", None),
+                do_yaml=bool(body.get("do_yaml", True)))
         if path == "/api/evolve/llm/test":
             return 200, engine.test_llm()
         if path == "/api/evolve/data":

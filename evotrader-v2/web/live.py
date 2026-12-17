@@ -1112,14 +1112,14 @@ class LiveEngine:
         # 持久化到 evolve_config.json 并热更新共享引擎（重启后不回退）。
         if any(x in changed for x in ("模型", "在线兜底", "在线兜底（已关闭）")):
             try:
-                from evolve import llm_sync
-                synced = llm_sync.sync_and_hot_apply()
+                from evolve import config_sync
+                synced = config_sync.sync_all()
                 if synced.get("ok"):
-                    changed.append("进化引擎 LLM 配置（已同步）")
+                    changed.append("进化引擎/控制台配置（已统一同步）")
                 else:
-                    _LOG.warning("同步 LLM 配置到 evolve 未成功：%s", synced)
+                    _LOG.warning("统一配置同步未成功：%s", synced)
             except Exception as exc:  # noqa: BLE001 - 同步失败不该阻断设置页保存
-                _LOG.warning("同步 LLM 配置到 evolve 失败：%s", exc)
+                _LOG.warning("统一配置同步失败：%s", exc)
         # 品种/周期切换走 request_switch（会作废当前局重开）
         if any(k in body for k in ("symbol", "interval", "source")):
             analyze_now = body.get("analyze_now") is True

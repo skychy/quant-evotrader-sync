@@ -196,7 +196,7 @@ class LiveCfg:
     live_confirm: str = ""
     symbol: str = "BTC/USDT:USDT"
     leverage: int = 5
-    notional_usdt: float = 20.0        # 单笔名义额
+    notional_usdt: float = 50.0        # 单笔名义额（实盘默认 50U；模拟盘按权益比例计算）
     # 风控护栏
     max_notional_pct: float = 0.20     # 单笔名义额占权益上限
     max_positions: int = 3             # 最大同时持仓数

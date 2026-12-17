@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/evolve/evolve.css?v=20261217-continuous" />
+  <link rel="stylesheet" href="/evolve/evolve.css?v=20261217-unify" />
 </head>
 <body>
   <header class="topbar">
@@ -105,6 +105,7 @@
 
       <h3>下单配置</h3>
       <p class="hint">模式切换已收口到页面顶部的三档切换器。默认为纯学习，任何下单默认关闭。</p>
+      <p id="order-mode-state" class="run-state">当前：未运行</p>
 
       <details class="live-config-card">
         <summary><h3 class="summary-h3">下单配置（paper 纸面成交 / live 真实下单）</h3></summary>
@@ -112,8 +113,9 @@
           <label class="check-line">
             <input id="in-paper-enabled" type="checkbox" /> paper 纸面成交推演（不下单）
           </label>
-          <label>paper 初始权益（USDT）
+          <label>账户权益（USDT，自动同步）
             <input id="in-paper-equity" type="number" min="1" max="1000000" value="1000" />
+            <span id="equity-source" class="hint">自动同步自 8788 模拟盘 / 实盘账户</span>
           </label>
           <label class="check-line">
             <input id="in-order-enabled" type="checkbox" /> live 真实下单（需确认词 LIVE）
@@ -376,6 +378,6 @@
     </div>
   </div>
 
-  <script src="/evolve/evolve.js?v=20261217-continuous"></script>
+  <script src="/evolve/evolve.js?v=20261217-unify"></script>
 </body>
 </html>

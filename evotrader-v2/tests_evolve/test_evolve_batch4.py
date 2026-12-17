@@ -231,12 +231,14 @@ class UpdateLiveTests(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(r["live"]["risk"]["max_positions"], 5)
 
-    def test_blocked_while_running(self):
-        """运行中禁止改下单配置。"""
+    def test_hot_apply_while_running(self):
+        """持续挂机进化运行中，保存下单配置可热更新并立即生效（不再拦截）。"""
         eng = self._engine()
         eng.phase = "running"
-        with self.assertRaises(ModeError):
-            eng.update_live(order_enabled=False)
+        r = eng.update_live(max_positions=4, notional_usdt=60)
+        self.assertTrue(r["ok"])
+        self.assertEqual(eng.cfg.live.max_positions, 4)
+        self.assertEqual(eng.cfg.live.notional_usdt, 60)
 
     def test_paper_config(self):
         """paper 配置项可独立更新。"""

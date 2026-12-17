@@ -1000,7 +1000,20 @@ class EvolutionEngine:
             "paper_initial_equity": float(lv.paper_initial_equity),
             "live_enabled": bool(self.cfg.live_enabled),
             "broker": self.broker_status(),
+            # 账户权益自动同步（只读，不写死 1000）；仅在 learning 且外部
+            # 账户连不上时 UI 才允许使用可编辑回退值。
+            "account": self._account_view(),
         }
+
+    def _account_view(self) -> dict:
+        try:
+            from . import equity_sync as EQ
+            return EQ.account_snapshot(self.cfg.mode, sandbox=bool(self.cfg.live.sandbox))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "equity": None, "available": None,
+                    "source": "", "label": "", "error": str(exc)[:200],
+                    "fallback_allowed": self.cfg.mode == "learning",
+                    "fallback_equity": 1000.0}
 
     def _latest_bars(self, n: int = 300) -> list[dict]:
         """取最新一段行情（优先 test 段尾部，其次 valid，最后 train）。
@@ -1182,7 +1195,20 @@ class EvolutionEngine:
             # 无持仓且新信号：开仓
             if open_pos is None and side_txt:
                 price = float(bars[-1]["c"])
-                qty = float(lv.notional_usdt) / max(price, 1e-9)
+                # 模拟盘/沙盒按账户权益比例计算名义额（不再写死固定值）；
+                # 实盘用固定名义额（默认 50U）。权益只读同步，见 equity_sync。
+                try:
+                    from . import equity_sync as EQ
+                    acct = EQ.account_snapshot(self.cfg.mode,
+                                               sandbox=bool(lv.sandbox))
+                    notional = EQ.effective_notional(
+                        self.cfg.mode, sandbox=bool(lv.sandbox),
+                        notional_usdt=float(lv.notional_usdt),
+                        max_notional_pct=float(lv.max_notional_pct),
+                        equity=acct.get("equity"))
+                except Exception:  # noqa: BLE001
+                    notional = float(lv.notional_usdt)
+                qty = float(notional) / max(price, 1e-9)
                 self._broker.place_market(
                     "buy" if last_sig > 0 else "sell", qty,
                     client_id=f"evo-{self.generation}",
@@ -1576,8 +1602,9 @@ class EvolutionEngine:
         开真实下单（order_enabled=true）需要确认词 LIVE；关掉（false）不需要。
         """
         with self._lock:
-            if self.phase in ("running", "stopping"):
-                raise ModeError("运行中不能改下单配置，请先停止进化。")
+            # 「保存下单配置」在持续挂机进化运行中也必须立即热生效：
+            # 本方法持有 self._lock，与 _step_generation 的写路径互斥，
+            # 因此运行中重建 broker 是线程安全的，下一代即刻用新配置。
             lv = self.cfg.live
             # 开真实下单前强制确认（防误触，页面与接口同守）
             if order_enabled is not None and bool(order_enabled) and lv.order_enabled is False:

@@ -130,6 +130,20 @@
     var recommended = (mode === "paper" || mode === "live");
     $("continuous-row").classList.toggle("recommended", recommended);
     $("continuous-reco").classList.toggle("hidden", !recommended);
+    // 「live 真实下单 / paper 纸面成交」与顶部三档切换器严格联动，
+    // 消除下单配置区与档位显示打架。
+    var orderState = $("order-mode-state");
+    var orderOn = $("in-order-enabled");
+    if (mode === "learning") {
+      orderState.textContent = "当前：🧠 纯学习 · 不下单（纸面推演仅在 paper 档启用）";
+      orderOn.disabled = true;
+    } else if (mode === "paper") {
+      orderState.textContent = "当前：🧪 模拟盘测试 · paper 纸面成交（不真实下单）";
+      orderOn.disabled = true;
+    } else {
+      orderState.textContent = "当前：🔒 实盘交易 · live 真实下单（需确认词 LIVE + broker 可用）";
+      orderOn.disabled = false;
+    }
   }
 
   function geneText(champion) {
@@ -456,11 +470,29 @@
   function fillLiveForm(lv) {
     if (!lv) return;
     $("in-paper-enabled").checked = !!lv.paper_enabled;
-    $("in-paper-equity").value = lv.paper_initial_equity || 1000;
+    // 账户权益自动同步（去掉写死 1000）：只有 learning 离线推演且外部账户
+    // 连不上时，才允许使用可编辑的回退值 1000。
+    var acct = lv.account || {};
+    var src = $("equity-source");
+    var eqInput = $("in-paper-equity");
+    if (acct.ok && acct.equity) {
+      eqInput.value = Math.round(acct.equity * 100) / 100;
+      eqInput.readOnly = true;
+      src.textContent = "🟢 " + (acct.label || ("自动同步自 " + acct.source)) +
+        " · 权益 " + fmt(acct.equity, 2) + " / 可用 " +
+        fmt(acct.available || acct.equity, 2) + " USDT";
+    } else if (acct.fallback_allowed) {
+      eqInput.readOnly = false;
+      eqInput.value = acct.fallback_equity || 1000;
+      src.textContent = "⚪ learning 离线推演 · 外部账户不可读，可编辑回退值 1000";
+    } else {
+      eqInput.readOnly = true;
+      src.textContent = "🔴 账户权益同步失败：" + (acct.error || "未知原因");
+    }
     $("in-order-enabled").checked = !!lv.order_enabled;
     $("in-live-symbol").value = lv.symbol || "BTC/USDT:USDT";
     $("in-live-leverage").value = lv.leverage || 5;
-    $("in-live-notional").value = lv.notional_usdt || 20;
+    $("in-live-notional").value = lv.notional_usdt || 50;
     $("in-live-maxnotional").value = Math.round((lv.max_notional_pct || 0.2) * 100);
     $("in-live-maxpos").value = lv.max_positions || 3;
     $("in-live-maxdd").value = Math.round((lv.max_daily_loss_pct || 0.06) * 100);
@@ -1107,13 +1139,15 @@
       .then(function (d) {
         liveTouched = false;
         var lv = d.live || {};
+        // 已写入 evolve_config.json 并热更新运行中引擎内存态，下一代即刻生效
         $("live-config-state").textContent = orderOn
-          ? ("已开启真实下单" + (lv.available ? "（broker 可用）" : "（broker 不可用）"))
-          : "已保存（真实下单关闭）";
+          ? ("已保存并生效（真实下单已开启" +
+             (lv.broker && lv.broker.available ? " · broker 可用" : " · broker 不可用") + "）")
+          : "已保存并生效（真实下单关闭）";
         refreshAll();
       })
       .catch(function (e) {
-        $("live-config-state").textContent = "保存失败：" + e.message;
+        $("live-config-state").textContent = "保存未生效：" + e.message;
       });
   });
 
