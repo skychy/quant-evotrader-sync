@@ -115,6 +115,21 @@ class TestMetricGuidedMutator(unittest.TestCase):
         self.assertGreater(out["exit"]["chandelier_atr"], g["exit"]["chandelier_atr"])
         self.assertEqual(out["meta"]["origin"], "metric_guided")
 
+    def test_no_shortfall_jitter_does_not_crash(self):
+        """无短板时轻微扰动 entry int 参数：不得抛 _clamp_int 参数个数错误。"""
+        g = G.normalize(_gene())[0]
+        healthy = {"trades": 30, "avg_win": 3.0, "avg_loss": -1.0,
+                   "max_dd_pct": 3.0, "win_rate_pct": 70.0}
+        self.assertFalse(any(M.metrics_shortfall(healthy).values()))
+        # 修复前：_clamp_int(v, *(int, lo, hi)) → 4 positional args → TypeError
+        out = M.mutate_guided(g, healthy, seed=1)
+        norm, _ = G.normalize(out)
+        p = norm["entry"]["params"]
+        spec = G.ENTRY_SPECS["ema_cross"]
+        for k in ("fast", "slow"):
+            self.assertGreaterEqual(p[k], spec[k][1])
+            self.assertLessEqual(p[k], spec[k][2])
+
     def test_low_trades_loosens_entry(self):
         g = G.normalize(_gene())[0]
         few = {"trades": 2, "avg_win": 1.0, "avg_loss": -1.0,

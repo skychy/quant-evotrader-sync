@@ -135,8 +135,9 @@ def mutate_guided(parent: dict, metrics: dict, *, seed: int | None = None) -> di
             if isinstance(params[k], int):
                 spec = G.ENTRY_SPECS[etype].get(k)
                 if spec:
+                    # ENTRY_SPECS 值为 (type, lo, hi)；_clamp_int 只收 (v, lo, hi)
                     params[k] = _clamp_int(params[k] + rng.choice([-1, 1]),
-                                           *spec)
+                                           spec[1], spec[2])
             else:
                 params[k] = round(params[k] * (1 + rng.uniform(-0.03, 0.03)), 6)
 
