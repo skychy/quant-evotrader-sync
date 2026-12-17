@@ -70,13 +70,20 @@ def profile_config() -> dict:
     d = _http_json(CONSOLE_SIM + "/api/ai/config")
     if not d:
         return {}
-    base = str(d.get("base_url") or "").strip()
-    # provider 自带默认端点（如 deepseek → https://api.deepseek.com/v1）
+    base = str(d.get("base_url") or "").strip().rstrip("/")
+    # provider 自带标准 OpenAI 兼容端点（如 deepseek → https://api.deepseek.com/v1）。
+    # 个人中心 state.json 的自定义 base_url 常缺 /v1（如 https://api.deepseek.com），
+    # 直接拿去拼 /chat/completions 会 404，这里按 provider 默认端点补全。
+    provider_default = ""
+    for p in (d.get("providers") or []):
+        if isinstance(p, dict) and str(p.get("id") or "") == str(d.get("provider") or ""):
+            provider_default = str(p.get("base_url") or "").strip().rstrip("/")
+            break
     if not base:
-        for p in (d.get("providers") or []):
-            if isinstance(p, dict) and str(p.get("id") or "") == str(d.get("provider") or ""):
-                base = str(p.get("base_url") or "").strip()
-                break
+        base = provider_default
+    elif provider_default and not base.endswith("/v1") \
+            and provider_default.startswith(base):
+        base = provider_default
     model = str(d.get("model") or "").strip()
     return {
         "enabled": bool(d.get("enabled")),
@@ -168,21 +175,26 @@ def sync_yaml_ai(path: str | Path, view: dict) -> dict:
     if new_raw == raw:
         return {"ok": True, "path": str(p), "changed": False, "hits": hits,
                 "backup": ""}
-    # cp -p 备份（保留属主/权限/时间戳）
+    # cp -p 等价备份（保留属主/权限/时间戳）。/etc/trade-agent 对服务用户
+    # trader 只读，备份改放 evolve 工作目录（同样持久、属主 trader）。
     ts = time.strftime("%Y%m%d-%H%M%S")
-    bak = p.with_name(p.name + f".bak-configsync-{ts}")
-    shutil.copy2(p, bak)
-    tmp = p.with_name(p.name + ".tmp-configsync")
-    tmp.write_text(new_raw, encoding="utf-8")
-    # 保持原属主/权限
+    name = p.name + f".bak-configsync-{ts}"
     try:
-        st = p.stat()
-        if hasattr(os, "chown"):
-            os.chown(tmp, st.st_uid, st.st_gid)
-        os.chmod(tmp, st.st_mode & 0o7777)
-    except (OSError, PermissionError):
-        pass
-    tmp.replace(p)
+        if os.access(p.parent, os.W_OK):
+            bak = p.with_name(name)
+        else:
+            wd = llm_sync.workdir_for()
+            wd.mkdir(parents=True, exist_ok=True)
+            bak = wd / name
+        shutil.copy2(p, bak)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "path": str(p), "error": f"备份失败：{exc}"}
+    # 原地覆写（ai 段很小且有备份可回滚）；保留原属主/权限
+    try:
+        p.write_text(new_raw, encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "path": str(p), "backup": str(bak),
+                "error": f"写入失败（需 yaml 属主为服务用户 trader）：{exc}"}
     log.info("已同步 %s 的 ai 段：%s（备份 %s）", p, hits, bak)
     return {"ok": True, "path": str(p), "changed": True, "hits": hits,
             "backup": str(bak)}
@@ -255,6 +267,12 @@ def sync_evolve_llm(p: dict, *, main_config: str | Path | None = None) -> dict:
                 llmc.fallback.enabled = False
             eng._llm_client = None
             eng._llm_profile_fp = None
+            # 立即按新主备配置重建 LLMRouter，让「已就绪」与连通测试马上可用
+            try:
+                eng._llm_build()
+                res["llm_rebuilt"] = True
+            except Exception as exc:  # noqa: BLE001
+                res["llm_rebuild_warning"] = str(exc)[:200]
             res["engine_updated"] = True
     except Exception as exc:  # noqa: BLE001
         res["engine_warning"] = str(exc)[:200]

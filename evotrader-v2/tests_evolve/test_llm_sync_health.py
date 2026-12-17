@@ -92,18 +92,19 @@ class DefaultAndPersistTests(unittest.TestCase):
             # 幂等：值没变不写盘
             self.assertFalse(llm_sync.persist(wd, WATCH)["changed"])
 
-    def test_persist_clears_fallback_when_unconfigured(self):
+    def test_persist_preserves_fallback_when_watch_unconfigured(self):
+        """/watch 未配在线兜底时，保留 evolve 已有 fallback（个人中心同步的在线大模型）。"""
         with tempfile.TemporaryDirectory() as d:
             wd = Path(d)
             p = _write_evolve_config(wd)
             llm_sync.persist(wd, WATCH)
             none_watch = {"base": LOCAL, "model": "Qwen3:14B",
                           "fallback_base": "", "fallback_model": "", "fallback_enabled": False}
-            self.assertTrue(llm_sync.persist(wd, none_watch)["changed"])
+            self.assertFalse(llm_sync.persist(wd, none_watch)["changed"])
             fb = _read(p)["llm"]["fallback"]
-            self.assertFalse(fb["enabled"])
-            self.assertEqual(fb["base_url"], "")
-            self.assertEqual(fb["model"], "")
+            self.assertTrue(fb["enabled"])
+            self.assertEqual(fb["base_url"], FB_BASE)
+            self.assertEqual(fb["model"], "deepseek-v4.1-flash")
 
 
 class SyncToEvolveTests(unittest.TestCase):

@@ -85,24 +85,52 @@ def probe(base_url: str, *, key: str = "", timeout: float = DEFAULT_TIMEOUT_SEC)
 
 
 def _effective() -> tuple[dict, dict]:
-    """读取主/兜底的当前生效配置（含个人中心联动），不回显密钥。"""
+    """读取主/兜底的当前生效配置（含个人中心联动），不回显密钥。
+
+    /watch 自己的「在线兜底 API」未配置时，回退到 evolve_config.json 的
+    ``llm.fallback`` —— 该栏位由 config_sync 从个人中心在线大模型同步而来，
+    避免兜底红框区域空着让人摸不着头脑。
+    """
+    primary = {"base": "", "model": "", "key": ""}
+    fb = {"base": "", "model": "", "enabled": False, "key": "", "source": ""}
     try:
         from sim import llm as SL
         cfg = SL.model_config()      # 内含 sync_from_profile()
-        fb = SL.fallback_config()
-        return (
-            {"base": str(cfg.get("base") or "").strip(),
-             "model": str(cfg.get("model") or "").strip(),
-             "key": str(getattr(SL, "OVERRIDE_KEY", "") or "")},
-            {"base": str(fb.get("base") or "").strip(),
-             "model": str(fb.get("model") or "").strip(),
-             "enabled": bool(fb.get("enabled")),
-             "key": str(getattr(SL, "FALLBACK_KEY", "") or "")},
-        )
+        wfb = SL.fallback_config()
+        primary = {"base": str(cfg.get("base") or "").strip(),
+                   "model": str(cfg.get("model") or "").strip(),
+                   "key": str(getattr(SL, "OVERRIDE_KEY", "") or "")}
+        fb = {"base": str(wfb.get("base") or "").strip(),
+              "model": str(wfb.get("model") or "").strip(),
+              "enabled": bool(wfb.get("enabled")),
+              "key": str(getattr(SL, "FALLBACK_KEY", "") or ""),
+              "source": "/watch 在线兜底 API"}
     except Exception as exc:  # noqa: BLE001
         log.warning("读取生效模型配置失败：%s", exc)
-        return ({"base": "", "model": "", "key": ""},
-                {"base": "", "model": "", "enabled": False, "key": ""})
+
+    if not fb["base"]:
+        try:
+            import json
+            from evolve import llm_sync
+            doc = json.loads((llm_sync.workdir_for() / "evolve_config.json")
+                             .read_text(encoding="utf-8"))
+            e = (doc.get("llm") or {}).get("fallback") or {}
+            if e.get("enabled") and e.get("base_url"):
+                key = ""
+                env_name = str(e.get("api_key_env") or "")
+                if env_name:
+                    try:
+                        from evolve import profile_sync as PS
+                        key = PS.resolve_secret(
+                            env_name, main_config=llm_sync.resolve_main_config())
+                    except Exception:  # noqa: BLE001
+                        key = ""
+                fb = {"base": str(e["base_url"]), "model": str(e.get("model") or ""),
+                      "enabled": True, "key": key,
+                      "source": "evolve_config.json（个人中心同步）"}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("读取 evolve 在线兜底配置失败：%s", exc)
+    return primary, fb
 
 
 def health_snapshot(*, timeout: float = DEFAULT_TIMEOUT_SEC) -> dict:
@@ -115,10 +143,11 @@ def health_snapshot(*, timeout: float = DEFAULT_TIMEOUT_SEC) -> dict:
     if not fb["base"]:
         f = {"status": "unconfigured", "latency_ms": None, "error": "",
              "checked_at": _now(), "base_url": "", "url": "",
-             "model": fb["model"], "role": "fallback"}
+             "model": fb["model"], "role": "fallback", "source": ""}
     else:
         f = probe(fb["base"], key=fb["key"], timeout=timeout)
         f["model"] = fb["model"]
         f["role"] = "fallback"
+        f["source"] = fb.get("source", "")
     return {"ok": True, "checked_at": _now(), "timeout_sec": timeout,
             "primary": p, "fallback": f}

@@ -123,11 +123,8 @@ def apply_to_cfg(cfg: C.EvolveCfg, w: dict) -> bool:
         if not fb.enabled:
             fb.enabled = True
             changed = True
-    elif llm.fallback is not None:
-        fb = llm.fallback
-        if fb.base_url or fb.model or fb.enabled:
-            fb.base_url, fb.model, fb.enabled = "", "", False
-            changed = True
+    # 真值源没有 /watch 在线兜底时**保留** evolve 已有 fallback：
+    # 该栏位可能由 config_sync 从个人中心在线大模型同步而来，不能被清空。
     return changed
 
 
@@ -165,8 +162,8 @@ def persist(workdir: str | Path, w: dict) -> dict:
         fb["base_url"] = w["fallback_base"]
         fb["model"] = w["fallback_model"]
         fb["enabled"] = True
-    else:
-        fb["base_url"], fb["model"], fb["enabled"] = "", "", False
+    # 真值源没有 /watch 在线兜底时保留 evolve 已有 fallback（可能来自
+    # config_sync 同步的个人中心在线大模型），不做清空覆盖。
     after = (str(llm.get("base_url") or ""), str(llm.get("model") or ""),
              _fb_signature(llm))
     changed = before != after
