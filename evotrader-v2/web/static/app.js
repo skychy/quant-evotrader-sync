@@ -431,8 +431,9 @@
     showHeat = preference('showHeat') !== '0'; showVP = preference('showVP') !== '0';
     applySubMode();
     heatSig = ''; hctx.clearRect(0, 0, hv.width, hv.height); octx.clearRect(0, 0, ov.width, ov.height);
-    liveSeg = null; segs.clear(); setLive(false); streamAtBottom = true;
+    liveSeg = null; segs.clear(); setLive(false); streamAtBottom = true; streamPaneH = 0;
     pane.innerHTML = '<div class="stream-empty" id="streamEmpty">等待当前市场的分析…</div>';
+    updateFollowHint();
     $('summaryText').textContent = '等待第一次决策…';
     $('streamSub').textContent = '等待下一根';
     $('posDot').classList.remove('on');
@@ -781,7 +782,22 @@
   const segs = new Map();            // id -> 段
   let streamAtBottom = true, liveSeg = null;
   const pane = $("streamPane");
-  pane.addEventListener("scroll", () => { streamAtBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40; }, { passive: true });
+  const FOLLOW_EPS = 40;
+  const followBtn = $("streamFollow");
+  let streamPaneH = 0;
+  // 只有用户仍贴着底部时才自动跟随；手动往上滚后立即脱离，避免被每帧拽回
+  function updateFollowHint() {
+    followBtn.hidden = streamAtBottom || pane.scrollHeight <= pane.clientHeight + FOLLOW_EPS;
+  }
+  pane.addEventListener("scroll", () => {
+    streamAtBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < FOLLOW_EPS;
+    updateFollowHint();
+  }, { passive: true });
+  followBtn.onclick = () => {
+    streamAtBottom = true;
+    pane.scrollTop = pane.scrollHeight;
+    updateFollowHint();
+  };
 
   // 从流到一半的 JSON 里取字段（不等它完整）
   function partialStr(raw, key) {
@@ -839,7 +855,12 @@
     pane.appendChild(el);
     const g = { id: d.id, el, think: el.querySelector(".think"), thinkTxt: el.querySelector(".think-txt"),
                 chips: el.querySelector(".ana-chips"), ana: el.querySelector(".ana"), phase: d.phase,
-                rRaw: "", cRaw: "", rShown: 0, aShown: 0, chipSig: "", done: false };
+                rRaw: "", cRaw: "", rShown: 0, aShown: 0, chipSig: "", done: false,
+                thinkAtBottom: true };
+    // 思考框也是独立滚动容器：用户往上翻看历史思考时不再被强制拉回底部
+    g.thinkTxt.addEventListener("scroll", () => {
+      g.thinkAtBottom = g.thinkTxt.scrollHeight - g.thinkTxt.scrollTop - g.thinkTxt.clientHeight < 24;
+    }, { passive: true });
     segs.set(d.id, g);
     while (segs.size > 8) { const [k, v] = segs.entries().next().value; v.el.remove(); segs.delete(k); }
     feedSeg(g, d.reasoning || "", d.content || "");
@@ -860,7 +881,7 @@
         g.think.style.display = "";
         g.thinkTxt.textContent = g.rRaw.slice(Math.max(0, g.rShown - 900), g.rShown);
         g.thinkTxt.classList.toggle("long", g.thinkTxt.scrollHeight > g.thinkTxt.clientHeight + 2);
-        g.thinkTxt.scrollTop = g.thinkTxt.scrollHeight;
+        if (g.thinkAtBottom) g.thinkTxt.scrollTop = g.thinkTxt.scrollHeight;
       }
       const reason = partialStr(g.cRaw, "reason") ?? "";
       if (g.aShown < reason.length) g.aShown = Math.min(reason.length, g.aShown + Math.max(1, Math.ceil((reason.length - g.aShown) / 14)));
@@ -872,7 +893,12 @@
       const sig = g.cRaw.length;
       if (sig !== g.chipSig) { g.chipSig = sig; const ch = chipsHtml(g.cRaw, g.phase); if (g.chips.__h !== ch) { g.chips.innerHTML = ch; g.chips.__h = ch; } }
     }
-    if (streamAtBottom) pane.scrollTop = pane.scrollHeight;
+    // 仅在内容高度真的增长时才写 scrollTop，避免每帧赋值干扰用户手动滚动
+    if (pane.scrollHeight !== streamPaneH) {
+      streamPaneH = pane.scrollHeight;
+      if (streamAtBottom) pane.scrollTop = pane.scrollHeight;
+      updateFollowHint();
+    }
     requestAnimationFrame(typeLoop);
   }
   requestAnimationFrame(typeLoop);

@@ -378,6 +378,17 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .think-txt { max-height: 160px; overflow-y: auto; overscroll-behavior: contain; color: #8d98ad; font: 11.5px/1.65 var(--mono); white-space: pre-wrap; }
 .think-txt::-webkit-scrollbar { width: 5px; } .think-txt::-webkit-scrollbar-thumb { background: rgba(129,140,248,.2); border-radius: 3px; }
 .think-tag { display: inline-block; font: 700 9.5px var(--display); letter-spacing: .14em; color: #a5b4fc; margin-bottom: 2px; }
+/* 脱离自动跟随时的一键回到底部：用户上翻历史内容不再被每帧拽回 */
+.stream-follow {
+  position: absolute; right: 18px; bottom: 12px; z-index: 3; cursor: pointer;
+  padding: 6px 13px; border-radius: 999px;
+  border: 1px solid rgba(129,140,248,.5); background: rgba(30,36,60,.92);
+  color: #c7d2fe; font: 600 11px var(--font); letter-spacing: .02em;
+  box-shadow: 0 4px 16px rgba(0,0,0,.35); backdrop-filter: blur(6px);
+}
+.stream-follow:hover { background: rgba(48,58,96,.96); border-color: rgba(165,180,252,.8); }
+.stream-follow:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.stream-follow[hidden] { display: none; }
 .ana-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 6px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font: 600 11px var(--mono); border: 1px solid rgba(120,190,235,.18); background: rgba(255,255,255,.03); color: #c9d6e6; animation: chipIn .35s ease; }
 .chip span { color: var(--muted); font-weight: 500; }

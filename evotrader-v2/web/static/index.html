@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=19" />
+  <link rel="stylesheet" href="/static/style.css?v=20-followscroll" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -186,6 +186,7 @@
               <div class="stream-pane" id="streamPane">
                 <div class="stream-empty" id="streamEmpty">每根 K 线收盘时，AI 的思考和分析会在这里逐字出现。</div>
               </div>
+              <button type="button" class="stream-follow" id="streamFollow" hidden>↓ 回到最新</button>
             </section>
           </div>
           <div class="tab-page" id="tab-position"></div>
@@ -252,6 +253,6 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=56"></script>
+  <script src="/static/app.js?v=57-followscroll"></script>
 </body>
 </html>
