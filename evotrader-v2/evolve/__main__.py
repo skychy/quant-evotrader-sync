@@ -14,7 +14,7 @@
 查看状态：
     python -m tradeagent.evolve status --workdir data/evolve
 
-切换模式（paper 需要确认词 PAPER，live 需要配置 live_enabled 且确认词 LIVE）：
+切换模式（paper 需要确认词 PAPER，live 需要确认词 LIVE，切档后下单仍受 8787 总开关保护）：
     python -m tradeagent.evolve mode paper --confirm PAPER --workdir data/evolve
 """
 from __future__ import annotations

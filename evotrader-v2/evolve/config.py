@@ -198,7 +198,7 @@ class LiveCfg:
 @dataclass
 class EvolveCfg:
     mode: str = "learning"                 # learning | paper | live
-    live_enabled: bool = False             # 配置级 live 批准（还需 API 二次确认）
+    live_enabled: bool = False             # 遗留配置开关：不再阻塞切档（保留 live_approve API 兼容）；live 切档只需 confirm=LIVE，下单仍受 8787 总开关保护
     live: LiveCfg = field(default_factory=LiveCfg)
     llm: LLMCfg = field(default_factory=LLMCfg)
     evolution: EvolutionCfg = field(default_factory=EvolutionCfg)

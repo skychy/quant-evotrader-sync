@@ -4,8 +4,9 @@
 运行模式门控：
   learning  只做历史回测与进化，不产生任何订单请求。
   paper     在 learning 基础上，每代把冠军放到验证段做纸面推演并记账（仍不下单）。
-  live      需要双重批准（配置 live_enabled + 接口确认词 LIVE + live.order_enabled）。
-            按冠军策略在最新信号上通过控制台 broker 真实下单（未批准时拒绝运行）。
+  live      需接口确认词 LIVE 批准；切档后下单仍受 8787 实盘总开关
+            （dry_run / strategy_enabled / 硬风控）双重保护。
+            按冠军策略在最新信号上通过控制台 broker 真实下单（缺确认词时拒绝切换）。
 """
 from __future__ import annotations
 
@@ -1468,14 +1469,13 @@ class EvolutionEngine:
             raise ModeError(f"未知模式：{mode}（可选 learning/paper/live）")
         with self._lock:
             if mode == "live":
-                if not self.cfg.live_enabled:
-                    raise ModeError(
-                        "live 模式需要先在 evolve_config.json 设置 live_enabled=true（配置级批准），"
-                        "并在接口输入确认词 LIVE。当前未批准。")
+                # 配置级 live_enabled 总闸已移除：实盘安全改由 confirm=LIVE 确认词
+                # + 8787 实盘总开关（dry_run / strategy_enabled / 硬风控）双重保护。
                 if str(confirm).strip().upper() != LIVE_CONFIRM_WORD:
                     raise ModeError("切到 live 需要在 confirm 字段输入确认词 LIVE。"
-                                    "live 模式会按冠军策略在最新信号上真实下单"
-                                    "（需另设 live.order_enabled=true）。")
+                                    "live 模式会按冠军策略在最新信号上真实下单；"
+                                    "即便切换成功，下单仍受 8787 实盘总开关"
+                                    "（dry_run / strategy_enabled / 硬风控）双重保护。")
             if mode == "paper" and self.phase == "running":
                 raise ModeError("运行中不能切换模式，请先停止进化。")
             if mode == "paper":

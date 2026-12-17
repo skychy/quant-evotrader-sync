@@ -568,7 +568,7 @@ class CommandProcessor:
     # 档位语义映射：QQ 侧 simple_mode(learn/sim/live) → evolve 引擎 mode(learning/paper/live)。
     #  - learn → learning：后台仅回测进化，不向任何盘下单
     #  - sim   → paper   ：仅向 8788 模拟盘推策略（confirm=PAPER），不动真钱
-    #  - live  → live    ：需 confirm=LIVE + 配置级 live_enabled=true；另受 8787 总开关双重保护
+    #  - live  → live    ：需 confirm=LIVE（配置级 live_enabled 总闸已移除）；另受 8787 总开关双重保护
     MODE_TO_EVOLVE = {"learn": "learning", "sim": "paper", "live": "live"}
     EVOLVE_TO_MODE = {"learning": "learn", "paper": "sim", "live": "live"}
     MODE_BADGE = {

@@ -247,5 +247,55 @@ class UpdateLiveTests(unittest.TestCase):
         self.assertEqual(eng.cfg.live.paper_initial_equity, 5000.0)
 
 
+class ModeSwitchGateTests(unittest.TestCase):
+    """切档门控：live_enabled 配置级总闸已移除，仅 confirm=LIVE 确认词守门。"""
+
+    def _engine(self, live_enabled=False):
+        cfg = C.EvolveCfg()
+        cfg.live_enabled = live_enabled
+        cfg.notify.main_config = ""
+        return EvolutionEngine(tempfile.mkdtemp(), cfg)
+
+    def test_live_with_confirm_without_live_enabled(self):
+        """未配置 live_enabled 时，带 confirm=LIVE 可正常切到 live。"""
+        eng = self._engine(live_enabled=False)
+        self.assertFalse(eng.cfg.live_enabled)
+        r = eng.set_mode("live", confirm="LIVE")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "live")
+        self.assertEqual(eng.cfg.mode, "live")
+
+    def test_live_without_confirm_blocked(self):
+        """缺 confirm 仍拦截（409 由 server 层映射），即便 live_enabled=True 也不放行。"""
+        for live_enabled in (False, True):
+            eng = self._engine(live_enabled=live_enabled)
+            with self.assertRaises(ModeError) as cm:
+                eng.set_mode("live")
+            self.assertIn("LIVE", str(cm.exception))
+            self.assertEqual(eng.cfg.mode, "learning")
+
+    def test_live_confirm_case_insensitive(self):
+        """confirm 大小写/空白不敏感（沿用 .strip().upper() 语义）。"""
+        eng = self._engine()
+        r = eng.set_mode("live", confirm="  live  ")
+        self.assertEqual(r["mode"], "live")
+
+    def test_paper_still_requires_confirm(self):
+        """paper 门控不受本次改动影响，仍需 confirm=PAPER。"""
+        eng = self._engine()
+        with self.assertRaises(ModeError):
+            eng.set_mode("paper")
+        self.assertEqual(eng.cfg.mode, "learning")
+        r = eng.set_mode("paper", confirm="PAPER")
+        self.assertEqual(r["mode"], "paper")
+
+    def test_learning_needs_no_confirm(self):
+        """learning 切档无需确认词（最安全档）。"""
+        eng = self._engine()
+        eng.cfg.mode = "paper"
+        r = eng.set_mode("learning")
+        self.assertEqual(r["mode"], "learning")
+
+
 if __name__ == "__main__":
     unittest.main()

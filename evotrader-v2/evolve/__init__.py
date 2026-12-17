@@ -8,7 +8,8 @@
 三种运行模式：
   learning  默认。只做回测与进化，不产生任何订单。
   paper     纸面成交：用最新行情按回测同规则模拟成交并记账，不触达交易所。
-  live      实盘下单：需 live_enabled + live.order_enabled + 确认词 LIVE 三重批准，
+  live      实盘下单：切档需确认词 LIVE；下单另需 live.order_enabled，
+            且仍受 8787 实盘总开关（dry_run / strategy_enabled / 硬风控）双重保护。
             经控制台 broker（api-sim 模拟盘 / api-contract 实盘，同一把 Key）真实下单，
             下单前过本地风控护栏。部署在控制台同机时自动复用其 exchange 配置与 Key。
 
