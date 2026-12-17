@@ -250,7 +250,9 @@ def evo_index():
 def evo_asset(fname: str):
     if fname not in ("evolve.js", "evolve.css"):
         return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
-    return FileResponse(_EVO_WEBUI / fname)
+    # 静态资源禁缓存：避免前端重构后浏览器命中旧 JS，与新 HTML 元素错配
+    # （旧 JS 里 $("sel-mode").value=... 会在新页面抛 setting 'value' of null）
+    return FileResponse(_EVO_WEBUI / fname, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/evolve/{rest:path}")
