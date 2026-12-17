@@ -773,6 +773,14 @@
       esc("多样性 " + parts.join(" · ")) + '</span>';
   }
 
+  function aiModeLabel(v) {
+    if (!hasText(v)) return "";
+    if (v === "local_ollama") return "本地主模型";
+    if (v === "online") return "在线兜底";
+    if (v === "rule_fallback") return "规则兜底";
+    return String(v);
+  }
+
   function renderDecisions(d) {
     var cards = d.cards || [];
     $("dec-count").textContent = d.total || cards.length;
@@ -846,6 +854,9 @@
           e7ValidSpan(c) +
           e9DivSpan(c) +
           '<span>LLM ' + esc(c.llm_provider || "none") + '</span>' +
+          (hasText(c.ai_mode)
+            ? '<span title="该代实际生效链路">AI ' + esc(aiModeLabel(c.ai_mode)) + '</span>'
+            : '') +
           e6WalkHtml(c) +
         '</div>' +
       '</article>';

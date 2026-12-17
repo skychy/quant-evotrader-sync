@@ -218,15 +218,30 @@ class LLMClient:
                     "error": str(exc)[:300]}
 
 
+def ai_mode_for_provider(name: str, index: int = 0) -> str:
+    """把 provider 名称映射为展示用 ai_mode。
+
+    当前部署：primary = 本地主模型（.11 Qwen3:14B）→ local_ollama；
+    fallback = 在线兜底大模型（deepseek）→ online。
+    兼容旧命名（online 主 / ollama 备）与未知自定义名（按位置 0/1 兜底）。
+    """
+    low = str(name or "").strip().lower()
+    if low in ("fallback", "online"):
+        return "online"
+    if low in ("primary", "ollama", "local_ollama"):
+        return "local_ollama"
+    return "local_ollama" if index == 0 else "online"
+
+
 class LLMRouter:
     """多 provider 路由：按顺序尝试，第一个成功即返回。
 
-    主备模型链：在线主模型 → 本地 Ollama 备用端点 → 双双不可用返回 None。
+    主备模型链（当前部署）：本地主模型 → 在线兜底大模型 → 纯本地规则。
     三级兜底（0 毫秒返回，绝不阻塞进化主循环）：
-      online       在线主模型成功
-      local_ollama 在线失败，本地 Ollama 备用成功
+      local_ollama 本地主模型成功
+      online       在线兜底大模型成功
       rule_fallback 全部失败/熔断冷却，调用方走纯本地规则
-    ai_mode 状态供 /api/status 与 QQ 机器人展示。
+    ai_mode 状态供 /api/status、决策卡与 QQ 机器人展示。
     """
 
     def __init__(self, providers: list[tuple[str, LLMClient]]):
@@ -258,8 +273,7 @@ class LLMRouter:
                             name, str(exc)[:200])
                 continue
             self.last_provider = name
-            # 主备链：第 0 个 = 在线主模型，第 1 个 = 本地 Ollama 备用
-            self.ai_mode = "online" if i == 0 else "local_ollama"
+            self.ai_mode = ai_mode_for_provider(name, i)
             return out
         # 全部失败：0 毫秒返回 None，进入 rule_fallback（纯本地规则兜底）
         self.last_provider = ""
@@ -294,7 +308,7 @@ class LLMRouter:
         if first_ok:
             idx = next((i for i, (n, _) in enumerate(self.providers)
                         if n == first_ok), 0)
-            self.ai_mode = "online" if idx == 0 else "local_ollama"
+            self.ai_mode = ai_mode_for_provider(first_ok, idx)
         else:
             self.ai_mode = "rule_fallback"
         out = {"ok": ok, "latency_ms": int((time.time() - t0) * 1000),

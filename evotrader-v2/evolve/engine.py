@@ -34,7 +34,7 @@ from . import store
 from .advisor import StrategyAdvisor
 from .assist import AssistService
 from .console import ConsoleClient
-from .llm import LLMClient, LLMError, LLMRouter
+from .llm import LLMClient, LLMError, LLMRouter, ai_mode_for_provider
 
 log = logging.getLogger("tradeagent.evolve.engine")
 
@@ -224,6 +224,13 @@ class EvolutionEngine:
 
     def _latest_provider(self) -> str:
         return str(getattr(self._llm_client, "last_provider", "") or "")
+
+    def _current_ai_mode(self) -> str:
+        """该代实际生效链路：本地主模型 / 在线兜底 / 规则兜底。"""
+        provider = self._latest_provider()
+        if provider:
+            return ai_mode_for_provider(provider)
+        return str(getattr(self._llm_client, "ai_mode", "") or "rule_fallback")
 
     def _llm_wake_allowed(self, scored: list[dict]) -> bool:
         """省 Token：低频唤醒大模型。
@@ -838,6 +845,7 @@ class EvolutionEngine:
                 decision = I.build_decision(
                     generation=self.generation, top=top, data_cfg=self.cfg.data,
                     mode=self.cfg.mode, llm_provider=provider,
+                    ai_mode=self._current_ai_mode(),
                     population_sig=population_sig, best_new=best_fresh,
                     champion_changed=champion_changed,
                     dataset_fingerprint=dataset_fp,
@@ -890,6 +898,7 @@ class EvolutionEngine:
             decision = I.build_decision(
                 generation=self.generation, top=top, data_cfg=self.cfg.data,
                 mode=self.cfg.mode, llm_provider=provider,
+                ai_mode=self._current_ai_mode(),
                 population_sig=population_sig, best_new=best_fresh,
                 dataset_fingerprint=dataset_fp,
                 seed=int(self.cfg.evolution.seed),

@@ -236,7 +236,8 @@ def build_decision(*, generation: int, top: dict, data_cfg, mode: str,
                    test_result: dict | None = None,
                    valid_gate: dict | None = None,
                    walk_forward: dict | None = None,
-                   population_diversity: dict | None = None) -> dict:
+                   population_diversity: dict | None = None,
+                   ai_mode: str = "") -> dict:
     ts = int(ts or time.time())
     gene = top.get("gene") or {}
     train = top.get("metrics") or {}
@@ -391,6 +392,8 @@ def build_decision(*, generation: int, top: dict, data_cfg, mode: str,
         "code_version": str(code_version or ""),
         "run_id": str(run_id or ""),
         "llm_provider": llm_provider or "",
+        # 该代实际生效链路：local_ollama（本地主模型）/ online（在线兜底）/ rule_fallback
+        "ai_mode": str(ai_mode or ""),
         "summary": summary,
         "note": "基于历史回测，不代表未来收益；learning 模式不产生订单。",
     }
