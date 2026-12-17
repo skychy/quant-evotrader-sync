@@ -221,10 +221,17 @@ def build_notifier(workdir: Path, cfg, *, dry_run: bool = False,
                               + "）"))
 
 
+def mode_label_text(mode: str) -> str:
+    """推送文案中的模式标签：动态读取当前真实 mode，避免写死旧措辞。"""
+    return {"learning": "learning 学习（仅回测）",
+            "paper": "paper 模拟盘",
+            "live": "live 实盘"}.get(mode, str(mode))
+
+
 def format_generation(gen: int, champion_name: str, metrics: dict,
-                      best: dict | None = None) -> str:
+                      best: dict | None = None, mode: str = "learning") -> str:
     lines = [
-        f"【进化AI·第 {gen} 代】",
+        f"【进化AI·第 {gen} 代汇总】",
         f"最优 {champion_name}",
         f"平均收益 {metrics.get('avg_return_pct')}% · "
         f"胜率 {metrics.get('win_rate_pct')}% · "
@@ -233,17 +240,15 @@ def format_generation(gen: int, champion_name: str, metrics: dict,
     ]
     if best:
         lines.append(f"历史最佳得分 {best.get('fitness')}（{best.get('name')}）")
-    lines.append("模式：学习（仅回测，不下单）")
+    lines.append(f"模式：{mode_label_text(mode)}")
     return "\n".join(lines)
 
 
 def format_champion(gene: dict, metrics: dict, mode: str) -> str:
     from . import gene as G
-    mode_label = {"learning": "学习（仅回测）", "paper": "纸面推演（不下单）",
-                  "live": "实盘模式（需批准，当前未接执行器）"}.get(mode, mode)
     return ("【进化AI·新纪录】\n"
             + G.describe(gene) + "\n"
             f"平均收益 {metrics.get('avg_return_pct')}% · "
             f"胜率 {metrics.get('win_rate_pct')}% · "
             f"最大回撤 {metrics.get('max_dd_pct')}%\n"
-            f"模式：{mode_label}")
+            f"模式：{mode_label_text(mode)}")
