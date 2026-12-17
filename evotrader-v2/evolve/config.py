@@ -86,6 +86,9 @@ class LLMCfg:
 class EvolutionCfg:
     population_size: int = 12
     generations: int = 5
+    # 持续挂机进化：每轮跑满 generations 代后的轮间冷却（秒）。
+    # 避免无行情/无成交时高速空转；冷却可被 stop 立即打断。
+    continuous_cooldown_sec: float = 3.0
     elite: int = 2
     mutation_rate: float = 0.55
     llm_rate: float = 0.2          # 每代新生个体中由 LLM 建议所占比例上限

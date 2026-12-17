@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/evolve/evolve.css?v=20261217-tierui" />
+  <link rel="stylesheet" href="/evolve/evolve.css?v=20261217-continuous" />
 </head>
 <body>
   <header class="topbar">
@@ -82,13 +82,26 @@
         <div class="kv"><span>QQ 通知</span><b id="st-notify">-</b></div>
       </div>
       <p id="st-error" class="error hidden"></p>
+      <!-- 方式一：单次 N 代批处理，跑满即停 -->
       <div class="row start-row">
         <label class="inline">代数
           <input id="in-generations" type="number" min="1" max="50" value="3" />
         </label>
-        <button id="btn-start" class="btn primary">开始进化</button>
+        <button id="btn-start" class="btn primary">单次进化</button>
         <button id="btn-stop" class="btn danger">停止</button>
       </div>
+      <p class="run-hint" id="single-hint">仅跑 3 代后自动停止</p>
+
+      <!-- 方式二：持续挂机进化（开关），模拟盘测试 / 实盘交易档位下高亮推荐 -->
+      <div class="run-mode-row" id="continuous-row">
+        <label class="switch-line">
+          <input id="in-continuous" type="checkbox" />
+          <span class="switch-title">持续挂机进化</span>
+          <span class="reco-tag hidden" id="continuous-reco">当前档位推荐</span>
+        </label>
+        <p class="run-hint" id="continuous-hint">基于真实成交持续循环进化，直到手动停止</p>
+      </div>
+      <p id="run-mode-state" class="run-state">当前：未运行</p>
 
       <h3>下单配置</h3>
       <p class="hint">模式切换已收口到页面顶部的三档切换器。默认为纯学习，任何下单默认关闭。</p>
@@ -363,6 +376,6 @@
     </div>
   </div>
 
-  <script src="/evolve/evolve.js?v=20261217-tierui"></script>
+  <script src="/evolve/evolve.js?v=20261217-continuous"></script>
 </body>
 </html>

@@ -245,7 +245,8 @@ def dispatch_post(engine: EvolutionEngine, path: str, body: dict) -> tuple[int, 
             gens = int(gens) if gens is not None else None
             if gens is not None and not 1 <= gens <= 50:
                 raise ModeError("generations 必须在 1~50 之间")
-            return 200, engine.start(gens)
+            continuous = bool(body.get("continuous", False))
+            return 200, engine.start(gens, continuous=continuous)
         if path == "/api/evolve/stop":
             # 立即返回（最多等一个原子小步由引擎内部语义保证），不阻塞 HTTP 线程。
             return 200, engine.stop(wait_sec=0.0)

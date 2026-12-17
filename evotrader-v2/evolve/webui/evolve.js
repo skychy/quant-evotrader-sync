@@ -126,6 +126,10 @@
       btn.classList.toggle("active", m === mode);
       btn.setAttribute("aria-pressed", m === mode ? "true" : "false");
     });
+    // 模拟盘测试 / 实盘交易档位下高亮推荐「持续挂机进化」
+    var recommended = (mode === "paper" || mode === "live");
+    $("continuous-row").classList.toggle("recommended", recommended);
+    $("continuous-reco").classList.toggle("hidden", !recommended);
   }
 
   function geneText(champion) {
@@ -170,9 +174,19 @@
   function eventLine(e) {
     var t = e.type;
     if (t === "run_start") {
-      return ["▶ 开始运行：目标 " + e.target_generations + " 代 · 模式 " +
+      var how = e.continuous
+        ? "持续挂机进化（每轮 " + e.target_generations + " 代，直到手动停止）"
+        : "单次批处理 目标 " + e.target_generations + " 代";
+      return ["▶ 开始运行：" + how + " · 模式 " +
         (MODE_LABEL[e.mode] || e.mode) + " · LLM " +
         (e.llm_enabled ? "启用（max_tokens=" + e.llm_max_tokens + "）" : "关闭"), "ev-run"];
+    }
+    if (t === "round_start") {
+      return ["↻ 第 " + e.round + " 轮开始（本轮 " + e.target_generations + " 代）", "ev-run"];
+    }
+    if (t === "round_end") {
+      return ["✓ 第 " + e.round + " 轮完成：" + e.generations + " 代 · 累计 " +
+        e.total_generations + " 代，自动进入下一轮", "ev-gen"];
     }
     if (t === "population_ready") {
       return ["种群初始化：共 " + e.population_size + " 个候选", "ev-gen"];
@@ -379,6 +393,7 @@
   var dataTouched = false;
   var liveTouched = false;
   var assistReady = false;
+  var continuousSwitching = false;   // 开关请求在途时，不让状态轮询回弹勾选
 
   function providerStateText(llm) {
     var lines = [];
@@ -513,6 +528,26 @@
     $("btn-assist").disabled = !assistReady;
 
     $("btn-stop").textContent = (st.phase === "stopping") ? "停止中…" : "停止";
+
+    // 运行方式状态区：单次 N 代（剩余 X 代）/ 持续挂机（第 X 轮 · 累计 Y 代）
+    var active = !!st.running || st.phase === "running" || st.phase === "stopping";
+    if (!continuousSwitching) {
+      $("in-continuous").checked = !!(st.continuous && active);
+    }
+    var stateEl = $("run-mode-state");
+    if (active && st.continuous) {
+      stateEl.textContent = "当前：持续挂机进化中（第 " + (st.round || 0) +
+        " 轮 / 累计 " + (st.total_generations || 0) + " 代）";
+      stateEl.className = "run-state";
+    } else if (active) {
+      stateEl.textContent = "当前：单次 " + (st.target_generations || 0) +
+        " 代（剩余 " + (st.remaining_generations || 0) + " 代）";
+      stateEl.className = "run-state";
+    } else {
+      stateEl.textContent = "当前：未运行" +
+        (st.continuous ? "（上次为持续挂机进化）" : "");
+      stateEl.className = "run-state idle";
+    }
     syncPolling(st);
   }
 
@@ -1102,18 +1137,62 @@
     $(id).addEventListener("change", markTouched(function (v) { llmTouched = v; }));
   });
 
+  function updateSingleHint() {
+    var gens = parseInt($("in-generations").value, 10) || 3;
+    $("single-hint").textContent = "仅跑 " + gens + " 代后自动停止";
+  }
+  $("in-generations").addEventListener("input", updateSingleHint);
+  $("in-generations").addEventListener("change", updateSingleHint);
+
+  // 方式一：单次 N 代批处理（跑满即停）
   $("btn-start").addEventListener("click", function () {
     var gens = parseInt($("in-generations").value, 10) || 3;
+    $("in-continuous").checked = false;
     EV.series = [];
     EV.best = null;
     $("live-log").innerHTML = "";
-    appendLog("启动中…", "ev-dim");
-    api("/api/evolve/start", { method: "POST", body: JSON.stringify({ generations: gens }) })
+    appendLog("启动中（单次 " + gens + " 代）…", "ev-dim");
+    api("/api/evolve/start", {
+      method: "POST",
+      body: JSON.stringify({ generations: gens, continuous: false })
+    })
       .then(function () { refreshAll(); })
       .catch(function (e) {
         $("st-error").textContent = "启动失败：" + e.message;
         $("st-error").classList.remove("hidden");
       });
+  });
+
+  // 方式二：持续挂机进化开关（开启即滚动进化，关闭或点「停止」才结束）
+  $("in-continuous").addEventListener("change", function () {
+    var on = this.checked;
+    continuousSwitching = true;
+    if (on) {
+      var gens = parseInt($("in-generations").value, 10) || 3;
+      EV.series = [];
+      EV.best = null;
+      $("live-log").innerHTML = "";
+      appendLog("启动持续挂机进化（每轮 " + gens + " 代，直到手动停止）…", "ev-dim");
+      api("/api/evolve/start", {
+        method: "POST",
+        body: JSON.stringify({ generations: gens, continuous: true })
+      })
+        .then(function () { continuousSwitching = false; refreshAll(); })
+        .catch(function (e) {
+          continuousSwitching = false;
+          $("in-continuous").checked = false;
+          $("st-error").textContent = "启动持续挂机进化失败：" + e.message;
+          $("st-error").classList.remove("hidden");
+        });
+    } else {
+      api("/api/evolve/stop", { method: "POST", body: "{}" })
+        .then(function () { continuousSwitching = false; refreshAll(); })
+        .catch(function (e) {
+          continuousSwitching = false;
+          $("st-error").textContent = "停止失败：" + e.message;
+          $("st-error").classList.remove("hidden");
+        });
+    }
   });
 
   $("btn-stop").addEventListener("click", function () {

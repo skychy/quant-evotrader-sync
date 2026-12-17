@@ -70,6 +70,11 @@ class EvolutionEngine:
         self.generation = 0
         self.current_generation = 0
         self._target_generations = 0
+        # 运行方式：False=单次 N 代批处理（跑满即停）；True=持续挂机循环（直到 stop）
+        self._continuous = False
+        self.round = 0                # 持续挂机：当前轮次
+        self.total_generations = 0    # 本次运行累计完成代数
+        self._round_generations = 0   # 本轮已完成代数
         self.population: list[dict] = []
         self.scored: list[dict] = []
         self.champion: dict | None = None
@@ -1330,7 +1335,70 @@ class EvolutionEngine:
         return True
 
     # ---------- 主循环 ----------
-    def _run(self, generations: int | None) -> None:
+    def _run_batch(self, target: int) -> int:
+        """跑一轮（最多 target 代），返回本轮实际完成的代数。"""
+        done = 0
+        for _ in range(target):
+            if self._stop.is_set():
+                break
+            if not self._step_generation():
+                break
+            if self._stop.is_set():
+                break
+            self.population = self._breed(self.scored)
+            done += 1
+            with self._lock:
+                self.total_generations += 1
+                self._round_generations += 1
+        return done
+
+    def _final_report(self) -> None:
+        """E7：最终报告——test 段只在此打开一次（不在每代评估）。"""
+        if self._stop.is_set() or self.champion is None:
+            return
+        champ_gene = self.champion.get("gene")
+        if not champ_gene:
+            return
+        self.evaluate_test_once(champ_gene)
+        # E6：walk-forward 同样只在最终报告算一次（不进每代/冠军选择）。
+        # 失败只置 None，不影响主流程。
+        try:
+            folds = int(getattr(
+                self.cfg.evolution, "walk_forward_folds", 0) or 3)
+            self._walk_forward_result = self.walk_forward(
+                champ_gene, folds=folds)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("E6 walk-forward 展示失败（置空，不影响主流程）：%s", exc)
+            self._walk_forward_result = None
+        # 最终结论展示：补写一张含 test + walk_forward 的决策卡。
+        if not self._stop.is_set():
+            self._write_final_report(self.champion)
+
+    def _run_continuous(self, target: int) -> None:
+        """持续挂机：每轮跑满 target 代后经冷却自动开启下一轮，直到显式 stop。
+
+        一轮没跑满（收到停止请求 / 世代被中断）时不再空转重开，避免
+        在行情或数据异常时高速循环。
+        """
+        cooldown = max(0.0, float(getattr(
+            self.cfg.evolution, "continuous_cooldown_sec", 3.0)))
+        while not self._stop.is_set():
+            with self._lock:
+                self.round += 1
+                self._round_generations = 0
+                r = self.round
+            self._emit("round_start", round=r, target_generations=target,
+                       mode=self.cfg.mode)
+            done = self._run_batch(target)
+            self._emit("round_end", round=r, generations=done,
+                       total_generations=self.total_generations)
+            if self._stop.is_set() or done < target:
+                break
+            # 轮间冷却：可被 stop 立即打断
+            self._stop.wait(cooldown)
+        self._final_report()
+
+    def _run(self, generations: int | None, continuous: bool = False) -> None:
         target = max(1, int(generations if generations is not None
                             else self.cfg.evolution.generations))
         try:
@@ -1339,9 +1407,14 @@ class EvolutionEngine:
                 self.current_generation = 0
                 self._interrupted = False
                 self._target_generations = target
+                self._continuous = bool(continuous)
+                self.round = 0
+                self.total_generations = 0
+                self._round_generations = 0
                 if not self._stop.is_set():
                     self.phase = "running"
             self._emit("run_start", target_generations=target,
+                       continuous=bool(continuous),
                        mode=self.cfg.mode,
                        llm_enabled=bool(self.cfg.llm.enabled),
                        llm_max_tokens=int(self.cfg.llm.max_tokens),
@@ -1354,32 +1427,12 @@ class EvolutionEngine:
                            population_size=len(self.population))
             if not self._stop.is_set():
                 self._resume_prepare()
-            for _ in range(target):
-                if self._stop.is_set():
-                    break
-                if not self._step_generation():
-                    break
-                if self._stop.is_set():
-                    break
-                self.population = self._breed(self.scored)
-            # E7：最终报告——test 段只在此打开一次（不在每代评估）。
-            if not self._stop.is_set() and self.champion is not None:
-                champ_gene = self.champion.get("gene")
-                if champ_gene:
-                    self.evaluate_test_once(champ_gene)
-                    # E6：walk-forward 同样只在最终报告算一次（不进每代/冠军选择）。
-                    # 失败只置 None，不影响主流程。
-                    try:
-                        folds = int(getattr(
-                            self.cfg.evolution, "walk_forward_folds", 0) or 3)
-                        self._walk_forward_result = self.walk_forward(
-                            champ_gene, folds=folds)
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("E6 walk-forward 展示失败（置空，不影响主流程）：%s", exc)
-                        self._walk_forward_result = None
-                # 最终结论展示：补写一张含 test + walk_forward 的决策卡。
-                if not self._stop.is_set():
-                    self._write_final_report(self.champion)
+            if not self._stop.is_set():
+                if continuous:
+                    self._run_continuous(target)
+                else:
+                    self._run_batch(target)
+                    self._final_report()
             log.info("进化结束：共 %d 代，最优 fitness=%s", self.generation, self.best_fitness)
         except Exception as exc:  # noqa: BLE001
             log.exception("进化循环异常")
@@ -1397,9 +1450,12 @@ class EvolutionEngine:
                 best = self.best_fitness
             self._save()
             self._emit("run_end", stopped=stopped, generation=gen,
+                       continuous=self._continuous, round=self.round,
+                       total_generations=self.total_generations,
                        best_fitness=best, error=(err or "")[:200])
 
-    def start(self, generations: int | None = None) -> dict:
+    def start(self, generations: int | None = None,
+              continuous: bool = False) -> dict:
         if self.cfg.mode == "live":
             # live 必须已具备真实下单条件（order_enabled + broker 可用），否则拒绝。
             if not self.cfg.live.order_enabled:
@@ -1420,10 +1476,18 @@ class EvolutionEngine:
             self._target_generations = max(
                 1, int(generations if generations is not None
                        else self.cfg.evolution.generations))
+            self._continuous = bool(continuous)
+            self.round = 0
+            self.total_generations = 0
+            self._round_generations = 0
             self._thread = threading.Thread(
-                target=self._run, args=(generations,), name="evolve-loop", daemon=True)
+                target=self._run, args=(generations, bool(continuous)),
+                name="evolve-loop", daemon=True)
             self._thread.start()
-        return {"ok": True, "phase": "running", "message": "进化已启动"}
+        return {"ok": True, "phase": "running",
+                "continuous": bool(continuous),
+                "message": ("持续挂机进化已启动（不限代数，直到手动停止）"
+                            if continuous else "进化已启动")}
 
     def stop(self, wait_sec: float = 0.0) -> dict:
         """请求停止：立即返回，最多等当前一个原子小步（回测/LLM 调用）结束。
@@ -1455,11 +1519,17 @@ class EvolutionEngine:
         return {"ok": True, "stopping": stopping, "phase": phase,
                 "message": message}
 
-    def run_blocking(self, generations: int | None = None) -> dict:
-        """同步跑完（CLI 冒烟/测试用）。"""
+    def run_blocking(self, generations: int | None = None,
+                     continuous: bool = False) -> dict:
+        """同步跑完（CLI 冒烟/测试用）。
+
+        continuous=True 时会一直循环到 stop()，仅应由测试线程驱动。
+        """
         self._stop.clear()   # 新一次运行不应继承上一次的停止请求
-        self._run(generations)
+        self._run(generations, continuous=continuous)
         return {"ok": not self.last_error, "generation": self.generation,
+                "continuous": self._continuous, "round": self.round,
+                "total_generations": self.total_generations,
                 "best_fitness": self.best_fitness, "error": self.last_error}
 
     # ---------- 模式 ----------
@@ -1853,6 +1923,14 @@ class EvolutionEngine:
                 "generation": self.generation,
                 "current_generation": self.current_generation,
                 "target_generations": self._target_generations,
+                # 运行方式：单次 N 代批处理 vs 持续挂机循环
+                "continuous": self._continuous,
+                "round": self.round,
+                "total_generations": self.total_generations,
+                "generations_per_round": self._target_generations,
+                "remaining_generations": max(0, self._target_generations -
+                    (self._round_generations if self._continuous
+                     else self.total_generations)),
                 "best_fitness": self.best_fitness,
                 "champion": self.champion,
                 "population_size": len(self.population),
