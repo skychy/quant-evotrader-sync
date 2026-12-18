@@ -70,20 +70,47 @@ def save_state(workdir: Path, state: dict) -> None:
         _atomic_write(state_path(workdir), json.dumps(doc, ensure_ascii=False, indent=2))
 
 
-def append_result(workdir: Path, record: dict) -> None:
+# ── 持续追加型 JSONL 的滚动上限 ──
+# evolve_results.jsonl / paper_ledger.jsonl 历史上纯追加无上限（曾到 132MB/19899 行）。
+# 用 stat 做体积快检：平时 O(1) 追加，只有超过 MAX_BYTES 才读盘原子重写，
+# 只保留最近 MAX_RECORDS 行。避免每代都读全文件拖慢写入。
+ROTATE_MAX_RECORDS = 5000
+ROTATE_MAX_BYTES = 20 * 1024 * 1024   # 20 MiB
+
+
+def _append_rotated(path: Path, record: dict,
+                    max_records: int = ROTATE_MAX_RECORDS,
+                    max_bytes: int = ROTATE_MAX_BYTES) -> None:
+    """追加一行；体积超限后原子截断，只保留最近 max_records 行。"""
     line = json.dumps(record, ensure_ascii=False)
     with _lock:
-        Path(workdir).mkdir(parents=True, exist_ok=True)
-        with results_path(workdir).open("a", encoding="utf-8") as fh:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+        # 体积快检：未超限直接返回，不读全文件
+        try:
+            if path.stat().st_size <= max_bytes:
+                return
+        except OSError:
+            return
+        # 超限：原子重写，保留最近 N 行（空行/损坏行一并丢弃）
+        try:
+            lines = [x for x in path.read_text(encoding="utf-8").splitlines()
+                     if x.strip()]
+        except OSError:
+            return
+        cap = max(1, int(max_records or ROTATE_MAX_RECORDS))
+        if len(lines) > cap:
+            lines = lines[-cap:]
+        _atomic_write(path, "\n".join(lines) + "\n")
+
+
+def append_result(workdir: Path, record: dict) -> None:
+    _append_rotated(results_path(workdir), record)
 
 
 def append_paper(workdir: Path, record: dict) -> None:
-    line = json.dumps(record, ensure_ascii=False)
-    with _lock:
-        Path(workdir).mkdir(parents=True, exist_ok=True)
-        with paper_path(workdir).open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+    _append_rotated(paper_path(workdir), record)
 
 
 def load_results(workdir: Path, limit: int = 50) -> list[dict]:
