@@ -219,14 +219,14 @@
       return [s, "ev-cand"];
     }
     if (t === "llm") {
-      return ["  LLM[" + (e.provider || "none") + "] " + (e.ok ? "成功" : "失败") +
+      return ["  LLM[" + llmLabel(e.provider) + "] " + (e.ok ? "成功" : "失败") +
         " · 候选 " + (e.candidates || 0) +
         (e.error ? " · " + e.error : ""), e.ok ? "ev-ok" : "ev-warn"];
     }
     if (t === "generation_end") {
       return ["✓ 第 " + e.generation + " 代完成：冠军 " + (e.champion || "-") +
         " · 得分 " + fmt(e.fitness, 3) +
-        (e.llm_provider ? " · LLM " + e.llm_provider : ""), "ev-ok"];
+        (e.llm_provider ? " · LLM " + llmLabel(e.llm_provider) : ""), "ev-ok"];
     }
     if (t === "generation_aborted") {
       return ["✕ 第 " + e.generation + " 代中止：已评估 " + e.scored + "/" + e.total +
@@ -255,7 +255,7 @@
     }
     if (t === "decision") {
       return ["◆ 决策卡：第 " + e.generation + " 代 · " + (e.champion || "-") +
-        " · 得分 " + fmt(e.fitness, 3) + (e.provider ? " · LLM " + e.provider : ""), "ev-ok"];
+        " · 得分 " + fmt(e.fitness, 3) + (e.provider ? " · LLM " + llmLabel(e.provider) : ""), "ev-ok"];
     }
     if (t === "experience") {
       return ["▣ 经验卡：" + (e.title || e.id || "-"), "ev-ok"];
@@ -332,7 +332,7 @@
       $("live-gen").textContent = String(e.generation || "-");
     }
     if (e.type === "llm") {
-      $("live-llm").textContent = (e.provider || "none") + " · " +
+      $("live-llm").textContent = llmLabel(e.provider) + " · " +
         (e.ok ? "成功 · 候选 " + (e.candidates || 0) : "失败");
     }
     if (e.type === "run_end") {
@@ -416,14 +416,14 @@
       var state = !p.enabled ? "未启用" : (p.configured ? "已配置" : "未配置");
       var key = p.has_key ? ("Key " + (p.key_mask || "已设置")) : "无 Key";
       var active = p.active ? " · 本次使用" : "";
-      lines.push(role + " " + (p.name || "-") + "：" + state +
+      lines.push(role + " " + llmLabel(p.name) + "：" + state +
         (p.base_url ? " · " + p.base_url : "") +
         (p.model ? " · " + p.model : "") +
         " · " + key + active +
         (p.last_error ? " · 最近错误：" + p.last_error : ""));
     });
     if (llm.latest_provider) {
-      lines.push("最近一次成功 provider：" + llm.latest_provider);
+      lines.push("最近一次成功 provider：" + llmLabel(llm.latest_provider));
     }
     return lines.join("\n");
   }
@@ -606,7 +606,7 @@
         "<td>" + esc(fmt(m.trades, 0)) + "</td>" +
         "<td>" + esc(fmt(vf, 3)) + "</td>" +
         "<td>" + esc(origin) + "</td>" +
-        "<td>" + esc(r.llm_provider || "-") + "</td>" +
+        "<td>" + esc(llmLabel(r.llm_provider)) + "</td>" +
         "</tr>";
     }).join("");
   }
@@ -773,12 +773,19 @@
       esc("多样性 " + parts.join(" · ")) + '</span>';
   }
 
-  function aiModeLabel(v) {
-    if (!hasText(v)) return "";
-    if (v === "local_ollama") return "本地主模型";
-    if (v === "online") return "在线兜底";
-    if (v === "rule_fallback") return "规则兜底";
-    return String(v);
+  // 统一 LLM 标签中文映射（仅渲染层，不改后端枚举值/落盘日志原文）
+  // local_ollama/primary -> 本地 Qwen3:14B
+  // online_fallback/fallback/online -> 在线兜底 (DeepSeek)
+  // rule_fallback -> 纯规则/随机变异；disabled/未开启 -> 已暂停 AI
+  function llmLabel(v) {
+    if (!hasText(v)) return "已暂停 AI";
+    var s = String(v).trim();
+    var l = s.toLowerCase();
+    if (l === "local_ollama" || l === "primary") return "本地 Qwen3:14B";
+    if (l === "online_fallback" || l === "fallback" || l === "online") return "在线兜底 (DeepSeek)";
+    if (l === "rule_fallback") return "纯规则/随机变异";
+    if (l === "disabled" || l === "off" || l === "none" || l === "未开启") return "已暂停 AI";
+    return s;
   }
 
   function renderDecisions(d) {
@@ -853,9 +860,9 @@
           lineageSpan(c) +
           e7ValidSpan(c) +
           e9DivSpan(c) +
-          '<span>LLM ' + esc(c.llm_provider || "none") + '</span>' +
+          '<span>LLM ' + esc(llmLabel(c.llm_provider)) + '</span>' +
           (hasText(c.ai_mode)
-            ? '<span title="该代实际生效链路">AI ' + esc(aiModeLabel(c.ai_mode)) + '</span>'
+            ? '<span title="该代实际生效链路">AI ' + esc(llmLabel(c.ai_mode)) + '</span>'
             : '') +
           e6WalkHtml(c) +
         '</div>' +
