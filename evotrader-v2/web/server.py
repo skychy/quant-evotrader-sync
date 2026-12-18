@@ -75,7 +75,7 @@ def _live_unavailable():
         status_code=503)
 
 
-def _warmup_cold_paths():
+def _warmup_cold_paths(_done=None):
     """后台静默预热 evolve 三个冷点，消除首请求 5~6s 卡顿。
 
     只读安全：reconcile 只读个人中心 state.json（不写 8788 state.json）；
@@ -109,14 +109,19 @@ def _warmup_cold_paths():
         (Path(__file__).resolve().parent / ".warmup_done").write_text("ok", encoding="utf-8")
     except Exception:
         pass
+    finally:
+        if _done is not None:
+            _done.set()
 
 
 @app.on_event("startup")
 def _start():
     import threading
-    # 后台静默预热 evolve 冷点（不阻塞对外接流量、只读）
-    threading.Thread(target=_warmup_cold_paths, daemon=True,
+    # 对外接流量前同步吸收冷点（上限 12s，只读；失败不阻塞服务）
+    _done = threading.Event()
+    threading.Thread(target=_warmup_cold_paths, args=(_done,), daemon=True,
                      name="evo-warmup").start()
+    _done.wait(timeout=12)
     tgt = manager or engine
     if tgt is None:
         return
