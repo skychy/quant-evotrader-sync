@@ -437,7 +437,7 @@
     $('summaryText').textContent = '等待第一次决策…';
     $('streamSub').textContent = '等待下一根';
     $('posDot').classList.remove('on');
-    ['decCards', 'tab-position', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
+    ['decCards', 'tab-position', 'tab-timeline', 'tab-monitor', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
       'baseTag', 'highTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
     ['symName', 'price', 'cdNum'].forEach(id => $(id).textContent = '—');
     $('cdProg').style.strokeDashoffset = '119.4';
@@ -1003,9 +1003,70 @@
       <div class="tl-detail">${detail}</div></div></div>`;
   }
 
+  /* ---------------- 只读联动监控（8777 / 8788 / paper 账本） ---------------- */
+  let monitorLedger = [];
+  function tlLedgerItem(rec) {
+    const acts = (rec.actions || []).map(a => a.action).filter(Boolean).join(" / ") || "—";
+    return `<div class="tl-item"><div class="tl-time">${rec.ts ? hm(rec.ts) : "--:--"}</div><div>
+      <div class="tl-line">paper · ${esc(rec.gene || "—")} · ${esc(acts)}</div>
+      <div class="tl-detail">收益 ${fx(rec.return_pct)}% · ${rec.n_trades == null ? "—" : rec.n_trades} 笔 · gen ${rec.generation == null ? "—" : rec.generation}</div>
+      </div></div>`;
+  }
+
+  function renderMonitor(m) {
+    const status = $("monitorStatus"), body = $("monitorBody");
+    if (!status || !body) return;
+    if (!m || m.ok === false) {
+      status.textContent = "读取失败"; status.className = "monitor-status warn";
+      body.innerHTML = `<div class="empty">${esc((m && m.error) || "只读联动接口不可用")}</div>`;
+      return;
+    }
+    status.textContent = "只读 · 无 LLM"; status.className = "monitor-status";
+    monitorLedger = Array.isArray(m.paper_ledger) ? m.paper_ledger : [];
+    const c = m.champion || {}, gate = c.valid_gate || {};
+    let h = `<div class="monitor-sec"><h4>① 8777 进化冠军</h4><div class="monitor-kv">
+      <span>策略</span><span>${esc(c.name || "暂无冠军")}</span>
+      <span>代次</span><span>${c.generation == null ? "—" : c.generation}</span>
+      <span>训练笔数</span><span>${c.train_trades == null ? "—" : c.train_trades}</span>
+      <span>验证笔数</span><span>${c.valid_trades == null ? "—" : c.valid_trades}</span>
+      <span>valid_gate</span><span><span class="monitor-badge ${gate.passed ? "pass" : "fail"}">${gate.passed ? "通过" : "未过闸"}</span> ${esc(gate.reason || "")}</span>
+      </div></div>`;
+    const pos = Array.isArray(m.sim_positions) ? m.sim_positions : [];
+    h += `<div class="monitor-sec"><h4>② 8788 api-sim 真实持仓</h4>`;
+    h += pos.length ? pos.map(p => {
+      const up = Number(p.unrealized || 0) >= 0;
+      return `<div class="monitor-row"><span>${esc(p.symbol || "—")} · ${esc(p.side || "—")} · ${esc(p.leverage || "")}x</span>
+        <span class="mono">均价 ${fx(p.entry, 4)} · 数量 ${fx(p.qty, 6)} ·
+        <span class="${up ? "monitor-pos-up" : "monitor-pos-down"}">浮盈 ${fx(p.unrealized, 4)}</span></span></div>`;
+    }).join("") : `<div class="empty">当前无模拟盘持仓</div>`;
+    if (m.sim_error) h += `<div class="monitor-note">8788 快照：${esc(m.sim_error)}</div>`;
+    h += `</div>`;
+    h += `<div class="monitor-sec"><h4>③ paper 账本最近 ${monitorLedger.length} 条</h4>`;
+    h += monitorLedger.length ? [...monitorLedger].reverse().map(p => {
+      const acts = (p.actions || []).map(a => a.action).filter(Boolean).join(" / ") || "—";
+      return `<div class="monitor-row"><span>${p.ts ? hm(p.ts) : "--:--"} · ${esc(p.gene || "—")}</span>
+        <span>${esc(acts)} · ${fx(p.return_pct)}%</span></div>`;
+    }).join("") : `<div class="empty">paper_ledger 暂无记录</div>`;
+    h += `</div><div class="monitor-note">纯只读：不下单、不触碰 8787 实盘与 8788 state.json；后台 AI 默认暂停，零大模型开销。</div>`;
+    body.innerHTML = h;
+  }
+
+  let monitorBusy = false;
+  async function loadMonitor() {
+    if (monitorBusy) return;
+    monitorBusy = true;
+    try {
+      const res = await fetch("/api/watch/monitor", { cache: "no-store" });
+      renderMonitor(await res.json());
+    } catch (e) {
+      renderMonitor({ ok: false, error: "只读联动服务未连接" });
+    } finally { monitorBusy = false; }
+  }
+
   let tlSig = "";
   function renderTimeline(s) {
-    const sig = JSON.stringify([s.timeline.length, s.history.length, s.episode.id]);
+    const sig = JSON.stringify([s.timeline.length, s.history.length, s.episode.id,
+      monitorLedger.length, monitorLedger[monitorLedger.length - 1]?.ts]);
     if (sig === tlSig) return;
     tlSig = sig;
     let h = `<div class="tl-ep"><span>当前 · ${esc(s.episode.id || "—")}</span></div>`;
@@ -1015,6 +1076,10 @@
       h += `<div class="tl-ep"><span>${esc(ep.episode_id)} · ${esc(ep.outcome || "")}</span>
         <span style="color:${ep.R > 0 ? C.up : ep.R < 0 ? C.down : "inherit"}">${R}</span></div>`;
       h += [...ep.steps].reverse().filter(x => !(x.kind === "decision" && x.action === "hold")).map(tlItem).join("");
+    }
+    if (monitorLedger.length) {
+      h += `<div class="tl-ep"><span>paper 账本（只读）</span></div>`;
+      h += [...monitorLedger].reverse().map(tlLedgerItem).join("");
     }
     const box = $("tab-timeline");
     box.innerHTML = h;
@@ -1068,7 +1133,7 @@
       renderHealthBadge("fallbackHealthBadge", d.fallback, "兜底");
       const hint = $("modelHealthHint");
       if (hint) hint.textContent = "最近检测：" + (d.checked_at || "-") +
-        " · 主 API 与兜底 API 的 /models 连通状态，每 30 秒自动刷新。";
+        " · 只读监控默认不自动探测模型端点；仅设置页手动检测。";
     } catch (e) {
       renderHealthBadge("modelHealthBadge", { status: "offline", error: "状态读取失败" }, "主 API ");
       renderHealthBadge("fallbackHealthBadge", { status: "unconfigured" }, "兜底");
@@ -1430,6 +1495,7 @@
     $("tabThumb").style.transform = `translateX(${tabs.indexOf(b) * 100}%)`;
     document.querySelectorAll(".tab-page").forEach(x => x.classList.toggle("active", x.id === "tab-" + b.dataset.tab));
     if (b.dataset.tab === "settings") loadSettings();
+    if (b.dataset.tab === "monitor") loadMonitor();
   });
   // 顶栏下拉与设置页同步
   async function reloadIfSettings() { if ($("tab-settings").classList.contains("active")) loadSettings(); }
@@ -1447,8 +1513,10 @@
   };
 
   loadState();
+  loadMonitor();
   setInterval(loadState, 1000);
+  setInterval(loadMonitor, 5000);
   setInterval(loadBars, 2500);
   setInterval(loadHeat, 3000);
-  setInterval(refreshLlmHealth, 30000);   // 模型/兜底连通状态每 30 秒自动检测
+  // 零大模型开销：不再每 30 秒自动探测主/兜底模型端点；仅设置页手动检测。
 })();

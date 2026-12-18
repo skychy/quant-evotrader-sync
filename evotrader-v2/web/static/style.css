@@ -270,12 +270,12 @@ button { font: inherit; color: inherit; }
 
 /* 分段控件：滑块跟随选中项 */
 .tabs {
-  position: relative; display: grid; grid-template-columns: repeat(4, 1fr); margin: 10px 10px 2px; padding: 4px;
+  position: relative; display: grid; grid-template-columns: repeat(5, 1fr); margin: 10px 10px 2px; padding: 4px;
   border-radius: 12px; background: rgba(3,7,12,.65); border: 1px solid rgba(120,190,235,.1);
   box-shadow: inset 0 1px 0 rgba(255,255,255,.03), inset 0 -10px 24px rgba(0,0,0,.3);
 }
 .tab-thumb {
-  position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 4); border-radius: 9px; z-index: 0;
+  position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 5); border-radius: 9px; z-index: 0;
   background: linear-gradient(180deg, rgba(94,234,212,.17), rgba(56,189,248,.05));
   border: 1px solid rgba(94,234,212,.35);
   box-shadow: 0 0 22px rgba(94,234,212,.16), inset 0 1px 0 rgba(255,255,255,.1);
@@ -506,3 +506,25 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .health-badge.bad { color: #ff9b9b; background: rgba(239,68,68,.10); border-color: rgba(239,68,68,.32); }
 .health-badge.idle { color: #9fb2c6; background: rgba(255,255,255,.05); border-color: #2a3242; }
 .health-badge.checking { color: #f5c451; background: rgba(245,196,81,.08); border-color: rgba(245,196,81,.30); }
+
+/* 只读联动监控区（8777 冠军 / 8788 模拟盘持仓 / paper 账本） */
+.monitor-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  border-bottom: 1px solid rgba(120,190,235,.12); }
+.monitor-title { font: 700 12.5px var(--font); letter-spacing: .06em; color: #cfe4f7; }
+.monitor-status { margin-left: auto; font: 600 10.5px var(--font); color: #7ee2a8; }
+.monitor-status.warn { color: #f5c451; }
+.monitor-sec { padding: 10px 12px; border-bottom: 1px solid rgba(120,190,235,.08); }
+.monitor-sec h4 { margin: 0 0 8px; font: 700 11.5px var(--font); letter-spacing: .08em; color: #7fb8e8; }
+.monitor-kv { display: grid; grid-template-columns: 92px 1fr; gap: 4px 8px; font: 11.5px/1.5 var(--font); }
+.monitor-kv span:nth-child(odd) { color: #7f93a8; }
+.monitor-kv span:nth-child(even) { color: #dce8f5; word-break: break-all; }
+.monitor-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font: 600 10px var(--font); }
+.monitor-badge.pass { color: #7ee2a8; background: rgba(46,204,113,.12); }
+.monitor-badge.fail { color: #ff9b9b; background: rgba(239,68,68,.12); }
+.monitor-row { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0;
+  border-bottom: 1px dashed rgba(120,190,235,.1); font: 11.5px/1.5 var(--font); }
+.monitor-row:last-child { border-bottom: 0; }
+.monitor-row .mono { font-family: var(--mono, ui-monospace, monospace); }
+.monitor-pos-up { color: #ff6b6b; }
+.monitor-pos-down { color: #4ade80; }
+.monitor-note { font: 10.5px/1.5 var(--font); color: #6f8093; padding: 8px 12px; }

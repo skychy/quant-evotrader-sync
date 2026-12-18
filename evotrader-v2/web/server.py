@@ -52,6 +52,22 @@ if not LIVE_ERR:
         LIVE_ERR = f"{type(_exc).__name__}: {_exc}"
 
 
+def _force_watch_paused():
+    """零大模型开销：服务启动后看盘 AI 一律暂停，不沿用存档里的 paused=false。
+
+    仅作用于本进程启动时构造的引擎；用户可在页面显式点「继续」。
+    绝不下单、不碰 8787 实盘、不写 8788 state.json。
+    """
+    if manager is not None:
+        for e in (manager.engines or {}).values():
+            e.paused = True
+    elif engine is not None:
+        engine.paused = True
+
+
+_force_watch_paused()
+
+
 def _live_unavailable():
     return JSONResponse(
         {"ok": False, "degraded": True,
@@ -237,7 +253,9 @@ if VIZ.exists():
 # ==================== 基因进化控制台（evolve 包挂载） ====================
 # 复用 evolve/server.py 的 route_request，不重复实现业务逻辑。
 # evolve 引擎懒加载单例，工作目录由 config_path 推导（v2 项目内独立目录）。
-from evolve.server import route_request as _evo_route, WEBUI_DIR as _EVO_WEBUI
+from evolve.server import (route_request as _evo_route, WEBUI_DIR as _EVO_WEBUI,
+                           workdir_for_main_config as _evo_workdir)
+from web import watch_monitor as _watch_monitor
 
 # 控制台主配置（决定 evolve 复用哪份 exchange/qq 配置）：
 #   1) 环境变量 EVOLVE_CONSOLE_CONFIG（显式指定，优先级最高）
@@ -290,6 +308,21 @@ async def evo_post(rest: str, request: Request):
         _evo_route, "POST", "/api/evolve/" + rest, {}, body if isinstance(body, dict) else {},
         config_path=EVO_CONFIG_PATH)
     return JSONResponse(payload, status_code=code)
+
+
+@app.get("/api/watch/monitor")
+async def watch_monitor_api():
+    """看盘页只读联动：8777 冠军 / 8788 模拟盘持仓 / paper 账本最近记录。
+
+    纯只读，不调用任何大模型；8788 仅 GET /api/state，不写 state.json。
+    """
+    try:
+        workdir = _evo_workdir(EVO_CONFIG_PATH)
+        data = await run_in_threadpool(_watch_monitor.read_monitor, workdir)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001 - 监控失败不影响看盘主流程
+        return JSONResponse({"ok": False, "error": str(exc)[:200]},
+                            status_code=503, headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":
