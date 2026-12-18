@@ -76,12 +76,18 @@ def save_state(workdir: Path, state: dict) -> None:
 # 只保留最近 MAX_RECORDS 行。避免每代都读全文件拖慢写入。
 ROTATE_MAX_RECORDS = 5000
 ROTATE_MAX_BYTES = 20 * 1024 * 1024   # 20 MiB
+ROTATE_KEEP_RATIO = 0.8   # 体积截断保留目标占比，留余量避免写满后立刻再次触发
 
 
 def _append_rotated(path: Path, record: dict,
                     max_records: int = ROTATE_MAX_RECORDS,
                     max_bytes: int = ROTATE_MAX_BYTES) -> None:
-    """追加一行；体积超限后原子截断，只保留最近 max_records 行。"""
+    """追加一行；体积超限时按「体积优先」原子截断。
+
+    截断策略：从最新行往回累加字节，只保留累计字节 <= max_bytes*KEEP_RATIO
+    的最近若干行，且不超过 max_records 上限。体积硬上限真正生效（不再出现
+    5000 行 ≈ 66MB 的体积超标）。单行本身超过目标时至少保留最新 1 行。
+    """
     line = json.dumps(record, ensure_ascii=False)
     with _lock:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,16 +99,82 @@ def _append_rotated(path: Path, record: dict,
                 return
         except OSError:
             return
-        # 超限：原子重写，保留最近 N 行（空行/损坏行一并丢弃）
+        # 超限：原子重写，体积优先保留最近行（空行/损坏行一并丢弃）
         try:
             lines = [x for x in path.read_text(encoding="utf-8").splitlines()
                      if x.strip()]
         except OSError:
             return
         cap = max(1, int(max_records or ROTATE_MAX_RECORDS))
-        if len(lines) > cap:
-            lines = lines[-cap:]
-        _atomic_write(path, "\n".join(lines) + "\n")
+        target = max(1, int(max_bytes * ROTATE_KEEP_RATIO))
+        kept: list[str] = []
+        total = 0
+        for row in reversed(lines):
+            size = len(row.encode("utf-8")) + 1  # + 换行符
+            if kept and total + size > target:
+                break
+            kept.append(row)
+            total += size
+            if len(kept) >= cap:
+                break
+        kept.reverse()
+        _atomic_write(path, "\n".join(kept) + "\n")
+
+
+def slim_result(record: dict) -> dict:
+    """首屏精简：保留前端淘汰榜渲染所需的嵌套骨架，剥掉冗余明细。
+
+    剥掉：champion.gene 完整基因、champion.metrics.recent_trades 逐笔明细、
+    individuals(20 条)、valid 明细与 population_* 等。保留 champion 的标量
+    指标 + gene.meta.origin + valid.fitness + llm_provider，前端无需改动。
+    完整明细走 results_view(detail=True) 或 find_result(workdir, generation)。
+    """
+    r = record if isinstance(record, dict) else {}
+    ch = r.get("champion") if isinstance(r.get("champion"), dict) else {}
+    m = ch.get("metrics") if isinstance(ch.get("metrics"), dict) else {}
+    valid = ch.get("valid") if isinstance(ch.get("valid"), dict) else {}
+    gene = ch.get("gene") if isinstance(ch.get("gene"), dict) else {}
+    meta = gene.get("meta") if isinstance(gene.get("meta"), dict) else {}
+    return {
+        "generation": r.get("generation"),
+        "ts": r.get("ts"),
+        "mode": r.get("mode"),
+        "llm_provider": r.get("llm_provider"),
+        "champion": {
+            "name": ch.get("name") or gene.get("name") or "",
+            "fitness": ch.get("fitness"),
+            "metrics": {
+                "avg_return_pct": m.get("avg_return_pct"),
+                "win_rate_pct": m.get("win_rate_pct"),
+                "max_dd_pct": m.get("max_dd_pct"),
+                "trades": m.get("trades"),
+            },
+            "valid": {"fitness": valid.get("fitness")},
+            "gene": {"meta": {"origin": meta.get("origin") or ""}},
+        },
+    }
+
+
+def find_result(workdir: Path, generation: int) -> dict | None:
+    """倒序扫描 results.jsonl 找指定 generation 的完整记录（命中即停）。"""
+    path = results_path(workdir)
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("generation") == generation:
+            return rec
+    return None
 
 
 def append_result(workdir: Path, record: dict) -> None:

@@ -24,12 +24,14 @@ def test_rotated_truncates_to_recent_on_size_limit(tmp_path):
 
 
 def test_rotated_core_keeps_recent(tmp_path):
+    """体积优先：最大字节极小时至少保留最新 1 行，且始终按时间正序。"""
     path = tmp_path / "x.jsonl"
     for i in range(12):
         store._append_rotated(path, {"i": i}, max_records=4, max_bytes=1)
     import json
     rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
-    assert [r["i"] for r in rows] == [8, 9, 10, 11]
+    assert rows[-1]["i"] == 11                 # 最新行必留
+    assert [r["i"] for r in rows] == list(range(12 - len(rows), 12))  # 正序最近段
 
 
 def test_rotated_no_truncate_below_limit(tmp_path):

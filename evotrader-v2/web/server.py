@@ -75,9 +75,36 @@ def _live_unavailable():
         status_code=503)
 
 
+def _warmup_cold_paths():
+    """后台静默预热 evolve 三个冷点，消除首请求 5~6s 卡顿。
+
+    只读安全：reconcile 只读个人中心 state.json（不写 8788 state.json）；
+    console/watch 仅 GET 8788 各只读接口；全程不碰 8787 实盘、不下单。
+    失败静默，绝不影响服务可用性。
+    """
+    import time
+    time.sleep(0.5)  # 让主引擎启动线程先跑，避免初始化争抢
+    jobs = (
+        ("status", lambda: _evo_route(
+            "GET", "/api/evolve/status", {}, None, config_path=EVO_CONFIG_PATH)),
+        ("console", lambda: _evo_route(
+            "GET", "/api/evolve/console", {}, None, config_path=EVO_CONFIG_PATH)),
+        ("watch", lambda: _watch_monitor.read_monitor(
+            _evo_workdir(EVO_CONFIG_PATH))),
+    )
+    for _name, _job in jobs:
+        try:
+            _job()
+        except Exception:  # noqa: BLE001 - 预热失败不影响服务可用性
+            pass
+
+
 @app.on_event("startup")
 def _start():
     import threading
+    # 后台静默预热 evolve 冷点（不阻塞对外接流量、只读）
+    threading.Thread(target=_warmup_cold_paths, daemon=True,
+                     name="evo-warmup").start()
     tgt = manager or engine
     if tgt is None:
         return

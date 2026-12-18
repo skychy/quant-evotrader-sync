@@ -2248,5 +2248,20 @@ class EvolutionEngine:
                 })
             return {"ok": True, "population": items}
 
-    def results_view(self, limit: int = 30) -> dict:
-        return {"ok": True, "results": store.load_results(self.workdir, limit=limit)}
+    def results_view(self, limit: int = 30, detail: bool = False,
+                     generation: int | None = None) -> dict:
+        """默认精简列表（首屏几十 KB）；detail=True 返回完整记录。
+
+        detail=True 且带 generation 时只返回该代完整 record（单条详情），
+        其余情况返回完整 record 列表（保持旧行为，供详情/导出调用）。
+        """
+        if detail and generation is not None:
+            hit = store.find_result(self.workdir, int(generation))
+            if hit is None:
+                return {"ok": False, "error": f"generation {generation} 未找到"}
+            return {"ok": True, "detail": True, "result": hit}
+        results = store.load_results(self.workdir, limit=limit)
+        if detail:
+            return {"ok": True, "detail": True, "results": results}
+        return {"ok": True, "detail": False,
+                "results": [store.slim_result(r) for r in results]}

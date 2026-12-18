@@ -219,7 +219,14 @@ def dispatch_get(engine: EvolutionEngine, path: str, qs: dict) -> tuple[int, dic
             limit = int((qs.get("limit") or ["30"])[0])
         except (TypeError, ValueError):
             limit = 30
-        return 200, engine.results_view(limit)
+        detail = str((qs.get("detail") or ["0"])[0]).lower() in ("1", "true", "yes")
+        generation = None
+        if detail:
+            try:
+                generation = int((qs.get("generation") or [""])[0] or 0) or None
+            except (TypeError, ValueError):
+                generation = None
+        return 200, engine.results_view(limit, detail=detail, generation=generation)
     if path == "/api/evolve/decisions":
         try:
             limit = int((qs.get("limit") or ["20"])[0])
