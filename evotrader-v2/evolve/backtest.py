@@ -325,6 +325,9 @@ def shadow_cost_backtest(gene: dict, segments: list[list[Bar]],
 class FitnessCfg:
     """淘汰评分权重。"""
     min_trades: int = 6
+    # 最低交易笔数硬门槛：不足直接 0 分（淘汰「半年不开一单」的极小样本过拟合）。
+    # 0 = 不启用（保持旧调用/测试兼容）；由 EvolutionCfg.min_trades_floor 注入。
+    min_trades_floor: int = 0
     dd_penalty: float = 0.8       # 每 1% 最大回撤扣多少分
     win_weight: float = 0.15      # 每 1% 胜率加多少分
     return_weight: float = 1.0    # 每 1% 平均收益加多少分
@@ -366,6 +369,10 @@ def fitness(metrics: dict, cfg: FitnessCfg | None = None) -> float:
       3. 最大单笔亏损 <= 总回撤的 30%（严禁抗单基因入选）
     """
     cfg = cfg or FitnessCfg()
+    # 最低交易笔数硬门槛：样本太少一律 0 分，杜绝极小样本高收益霸榜。
+    if int(cfg.min_trades_floor or 0) > 0:
+        if int(metrics.get("trades") or 0) < int(cfg.min_trades_floor):
+            return 0.0
     score = (metrics["avg_return_pct"] * cfg.return_weight
              + metrics["win_rate_pct"] * cfg.win_weight
              - metrics["max_dd_pct"] * cfg.dd_penalty)

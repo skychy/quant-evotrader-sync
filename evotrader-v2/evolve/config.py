@@ -114,6 +114,9 @@ class EvolutionCfg:
     walk_forward_folds: int = 0
     # 淘汰评分
     min_trades: int = 6
+    # 训练段最低交易笔数硬门槛：不足直接 0 分，淘汰「半年不开一单」极小样本过拟合。
+    # 1h 周期训练段约 6000+ 根 K 线，20 笔是避免偶然高收益霸榜的下限。
+    min_trades_floor: int = 20
     dd_penalty: float = 0.8
     win_weight: float = 0.15
 

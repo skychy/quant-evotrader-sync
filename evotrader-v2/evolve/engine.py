@@ -494,6 +494,7 @@ class EvolutionEngine:
         e = self.cfg.evolution
         return BT.FitnessCfg.for_mode(
             self.cfg.mode, live_min_trades=e.min_trades,
+            min_trades_floor=int(getattr(e, "min_trades_floor", 0) or 0),
             dd_penalty=e.dd_penalty, win_weight=e.win_weight)
 
     def score_gene(self, gene: dict) -> dict:

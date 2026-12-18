@@ -27,10 +27,10 @@ log = logging.getLogger("tradeagent.evolve.llm")
 # 走本地规则兜底，绝不阻塞进化引擎主循环与 Web 响应。
 # --------------------------------------------------------------------------- #
 # 单次请求硬超时（秒）。本机 Qwen3:14B 开启 reasoning 后单次推理常需 10~25s，
-# 旧的 8s 会把健康的主 API 误判为超时并连锁触发 30 分钟熔断，最终长期
-# rule_fallback（进化每代 0 分）。30s 兼顾本地模型推理与不阻塞进化主循环；
-# 主 API 仍失败时由 LLMRouter 自动切到个人中心同步的在线兜底大模型。
-HARD_TIMEOUT_SEC = 30.0
+# 旧的 8s/30s 会把健康的主 API 误判为超时并连锁触发 30 分钟熔断，最终长期
+# rule_fallback（进化每代 0 分）。90s 给本地模型充足推理时间、减少偶发
+# ReadTimeout 误熔断；主 API 仍失败时由 LLMRouter 自动切到在线兜底。
+HARD_TIMEOUT_SEC = 90.0
 AUTH_DISABLED_SEC = 1800.0      # 401/403/连续失败熔断冷却（30 分钟）
 FAIL_THRESHOLD = 2
 
