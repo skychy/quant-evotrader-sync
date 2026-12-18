@@ -73,6 +73,13 @@ class EvolutionEngine:
                              else str(profile_sync.console_config_path() or ""))
         # 启动即把个人中心的在线大模型配置投影到 cfg.llm（单向联动）
         profile_sync.apply_to_llm_cfg(self.cfg.llm, main_config=self._main_config)
+        # 临时零 LLM 开关：workdir 下存在 .llm_temp_off 时强制关闭全部大模型
+        # （本地主模型 + 在线兜底都不构建），进化只走纯规则/指标定向变异。
+        # 这是一个文件级开关，不触碰任何 state.json / 交易配置；删除该文件并
+        # 重启即可恢复原 LLM 链路。放在 profile_sync 之后，覆盖真值源投影。
+        if (self.workdir / ".llm_temp_off").is_file():
+            self.cfg.llm.enabled = False
+            log.info("检测到 .llm_temp_off：本轮禁用全部 LLM，仅走规则/随机变异")
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
