@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""QQ 进化推送：仅新纪录或每 50 代推送 + 模式文案动态读取的聚焦测试。"""
+"""QQ 进化推送：仅新纪录或每 500 代（最小间隔 1 小时）+ 模式文案动态读取的聚焦测试。"""
 from __future__ import annotations
 
 import os
@@ -81,15 +81,38 @@ class NotifyMilestoneTests(unittest.TestCase):
         eng._notify_generation(self._top())
         self.assertEqual(self.sent, [], "普通代不得推送")
 
-    def test_milestone_generation_pushed_once(self):
+    def test_old_50_milestone_no_longer_pushed(self):
         eng = self._eng()
         eng.generation = 50
         eng.champion = {"generation": 3, "gene": GENE}
         eng.best_fitness = 1.0
         eng._notify_generation(self._top())
+        self.assertEqual(self.sent, [], "每 50 代旧里程碑不再推送")
+
+    def test_milestone_generation_pushed_once(self):
+        eng = self._eng()
+        eng.generation = 500
+        eng.champion = {"generation": 3, "gene": GENE}
+        eng.best_fitness = 1.0
+        eng._notify_generation(self._top())
         self.assertEqual(len(self.sent), 1)
-        self.assertIn("第 50 代汇总", self.sent[0])
+        self.assertIn("第 500 代汇总", self.sent[0])
         self.assertIn("模式：paper 模拟盘", self.sent[0])
+
+    def test_milestone_min_interval_one_hour(self):
+        eng = self._eng()
+        eng.champion = {"generation": 3, "gene": GENE}
+        eng.best_fitness = 1.0
+        eng.generation = 500
+        eng._notify_generation(self._top())
+        self.assertEqual(len(self.sent), 1, "首个里程碑应推送")
+        eng.generation = 1000
+        eng._notify_generation(self._top())
+        self.assertEqual(len(self.sent), 1, "1 小时内第二个里程碑应被节流")
+        eng._last_gen_notify_ts -= 3601
+        eng.generation = 1500
+        eng._notify_generation(self._top())
+        self.assertEqual(len(self.sent), 2, "超过 1 小时后恢复推送")
 
     def test_new_best_skipped_here_when_champion_on(self):
         """新纪录代由 _notify_champion 推送，_notify_generation 不重复。"""

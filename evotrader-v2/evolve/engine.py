@@ -1391,11 +1391,11 @@ class EvolutionEngine:
         return True
 
     def _notify_generation(self, top: dict) -> None:
-        """每 50 代汇总一次；新纪录代交给 _notify_champion，避免重复刷屏。
+        """每 500 代汇总一次（且距上次汇总至少 1 小时）；新纪录代交给 _notify_champion，避免重复刷屏。
 
         触发条件（满足其一才推，且同一代只推一条）：
           - 本代刷新历史最佳（best_fitness 创新高）→ 由 on_champion 推"新纪录"；
-          - 第 50 的整数倍代 → 这里推"汇总"。
+          - 第 500 的整数倍代 → 这里推"汇总"（受最小间隔 3600s 节流）。
         """
         from . import notify as N
         if self._notifier is None or not self._notifier.enabled:
@@ -1403,11 +1403,20 @@ class EvolutionEngine:
         is_new_best = (self.champion is not None
                        and self.champion.get("generation") == self.generation)
         champion_will_push = is_new_best and self.cfg.notify.on_champion
-        is_milestone = self.generation > 0 and self.generation % 50 == 0
+        is_milestone = self.generation > 0 and self.generation % 500 == 0
         # 非里程碑/非新纪录，或新纪录已由 champion 推送 → 不重复推
         if (not (is_milestone or is_new_best)) or champion_will_push:
             return
         if not self.cfg.notify.on_generation:
+            return
+        now_ts = time.time()
+        min_interval = float(getattr(self.cfg.notify, "generation_min_interval_sec", 3600) or 0)
+        last_ts = float(getattr(self, "_last_gen_notify_ts", 0.0) or 0.0)
+        # 里程碑汇总最小间隔闸门（默认 1 小时）；新纪录兜底摘要不受此限，避免漏推
+        if (not is_new_best and min_interval > 0
+                and last_ts and now_ts - last_ts < min_interval):
+            log.info("第 %d 代里程碑距上次汇总推送不足 %.0f 秒，跳过本次推送",
+                     self.generation, min_interval)
             return
         text = N.format_generation(
             self.generation, top["gene"]["name"], top["metrics"],
@@ -1415,6 +1424,8 @@ class EvolutionEngine:
              "fitness": self.best_fitness} if self.champion else None,
             mode=self.cfg.mode)
         self._notify(text)
+        if not is_new_best:
+            self._last_gen_notify_ts = now_ts
 
     def _notify_champion(self, top: dict) -> None:
         from . import notify as N

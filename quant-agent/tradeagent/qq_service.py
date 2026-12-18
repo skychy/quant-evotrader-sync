@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -65,6 +66,11 @@ class TradeQQBot:
         self.targets = parse_targets(q.push_targets)
         self.cursor_file = Path("data/qqbot_cursor.json")
         self.cursor = self._load_cursor()
+        # 告警内容指纹冷却表：{指纹: 上次推送时间戳}，随 cursor 持久化
+        try:
+            self._alert_cd: dict[str, float] = dict(self.cursor.get("alert_cd") or {})
+        except Exception:  # noqa: BLE001
+            self._alert_cd = {}
         self.ids_file = Path("data/qqbot_ids.json")
         self._push_task: asyncio.Task | None = None
         # ── QQ 终极交互升级 v2 ──
@@ -609,6 +615,26 @@ class TradeQQBot:
             return "evolve"
         return "protection" if lvl in ("warn", "error") else "entry"
 
+    @staticmethod
+    def _alert_cooldown_sec(cfg: Any) -> int:
+        """同类告警内容冷却秒数，默认 30 分钟（qq.alert_cooldown_sec 可覆盖，0=关闭）。"""
+        raw = getattr(getattr(cfg, "qq", None), "alert_cooldown_sec", 1800)
+        try:
+            val = 1800 if raw is None else int(raw)
+        except Exception:  # noqa: BLE001
+            val = 1800
+        return max(0, val)
+
+    @staticmethod
+    def _alert_fingerprint(item: dict) -> str:
+        """告警内容指纹：日期/时间/数字（价格、数量、金额、百分比等）归一化为 #，
+        完全相同或仅数值微调的同类告警归到同一指纹，用于冷却去重。"""
+        text = str(item.get("text") or "")
+        norm = re.sub(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?", "#", text)
+        norm = re.sub(r"[-+]?\d+(?:\.\d+)?%?", "#", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+        return norm[:160]
+
     def _push_alerts(self) -> None:
         since = int(self.cursor.get("alert_id") or 0)
         data = self.processor.get(f"/api/alerts?since={since}")
@@ -660,6 +686,24 @@ class TradeQQBot:
                 self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
                 self._save_cursor()
                 continue
+            # 内容指纹冷却：同类告警（文本相同或仅数值变化）冷却期内只打本地日志，
+            # 不再发 QQ；交易日切换、每日战报与带结构化平仓卡片的成交事件不受影响。
+            fp = ""
+            cd_sec = self._alert_cooldown_sec(self.cfg)
+            cooldown_exempt = (bool(card) or "新交易日" in _text0
+                               or "每日战报" in _text0)
+            if cd_sec > 0 and not cooldown_exempt:
+                fp = f"{self._env_kind()}|{self._alert_fingerprint(item)}"
+                now_ts = time.time()
+                last_ts = float(self._alert_cd.get(fp) or 0.0)
+                if last_ts and now_ts - last_ts < cd_sec:
+                    log.info(
+                        "QQ 告警冷却跳过（同类内容 %d 秒冷却，剩余 %d 秒，仅本地记录）：%s",
+                        cd_sec, max(0, int(cd_sec - (now_ts - last_ts))), _text0[:160],
+                    )
+                    self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
+                    self._save_cursor()
+                    continue
             env_tag = "🟢【实盘】" if self._env_kind() == "live" else "🔵【模拟】"
             if card:
                 # 平仓记录带结构化数据 → 绘制图片卡片推送
@@ -713,6 +757,16 @@ class TradeQQBot:
             if not sent_card:
                 for target in self.targets:
                     self.sender.send(target["type"], target["id"], text)
+            if fp:
+                now_ts = time.time()
+                self._alert_cd[fp] = now_ts
+                keep_sec = max(cd_sec * 4, 86400)
+                self._alert_cd = {k: v for k, v in self._alert_cd.items()
+                                  if now_ts - float(v or 0) < keep_sec}
+                if len(self._alert_cd) > 500:
+                    self._alert_cd = dict(sorted(self._alert_cd.items(),
+                                                 key=lambda kv: kv[1])[-500:])
+                self.cursor["alert_cd"] = self._alert_cd
             self.cursor["alert_id"] = max(int(self.cursor.get("alert_id") or 0), int(item.get("id") or 0))
             self._save_cursor()
 
