@@ -95,8 +95,12 @@ def _warmup_cold_paths():
     for _name, _job in jobs:
         try:
             _job()
-        except Exception:  # noqa: BLE001 - 预热失败不影响服务可用性
-            pass
+        except Exception as exc:  # noqa: BLE001 - 预热失败不影响服务可用性
+            print(f"[warmup] {_name} failed: {exc}", flush=True)
+    try:
+        (Path(__file__).resolve().parent / ".warmup_done").write_text("ok", encoding="utf-8")
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
