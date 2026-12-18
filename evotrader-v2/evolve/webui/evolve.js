@@ -960,6 +960,15 @@
       (cls || "") + '">' + esc(value) + '</b></div>';
   }
 
+  /* 多段数值各自按正负上色（用于「已实现 / 未实现」这类组合指标）。 */
+  function cstatPairHtml(label, parts) {
+    var html = parts.map(function (p) {
+      var cls = p.cls || "";
+      return '<span class="' + cls + '">' + esc(p.text) + '</span>';
+    }).join('<span class="cstat-sep"> / </span>');
+    return '<div class="cstat"><span>' + esc(label) + '</span><b>' + html + '</b></div>';
+  }
+
   var lastConsole = null;
   var consoleTab = "trades";  // trades=成交明细（默认） | overview=账户概览
 
@@ -1104,8 +1113,10 @@
       cstatHtml("账户权益", fmt(state.equity, 2)),
       cstatHtml("总盈亏", fmt(pnl.total, 2) +
         (pnlPct !== null ? " (" + fmt(pnlPct, 2) + "%)" : ""), signCls(pnl.total)),
-      cstatHtml("已实现 / 未实现", fmt(pnl.realized, 2) + " / " + fmt(pnl.unrealized, 2),
-        signCls(pnl.unrealized)),
+      cstatPairHtml("已实现 / 未实现", [
+        { text: fmt(pnl.realized, 2), cls: signCls(pnl.realized) },
+        { text: fmt(pnl.unrealized, 2), cls: signCls(pnl.unrealized) }
+      ]),
       cstatHtml("风控预算", fmt(budget.amount, 2) +
         (budgetPct !== null ? " (" + fmt(budgetPct, 2) + "%)" : "")),
       cstatHtml("成交", fmt(tradeCount, 0) + " 笔 · 胜率 " +
