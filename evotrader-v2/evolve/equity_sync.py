@@ -71,14 +71,16 @@ def account_snapshot(mode: str = "learning", *, sandbox: bool = True,
         out["error"] = "实盘账户接口不可读（8787 /api/state 无权益数据）"
     else:
         # paper / sandbox：8788 模拟盘账户
-        prof = _get(SIM_API + "/api/profile")
-        asset = prof.get("asset") if isinstance(prof.get("asset"), dict) else {}
-        eq = _num(asset.get("total"))
-        avail = _num(asset.get("available")) or eq
+        # 优先 /api/state（毫秒级且已含 equity）；/api/profile 有 2~5s 慢查询，
+        # 仅在 state 无 equity 时才回退，避免每次 status 首屏阻塞数秒。
+        st = _get(SIM_API + "/api/state")
+        eq = _num(st.get("equity"))
+        avail = _num(st.get("available")) or eq
         if eq is None:
-            st = _get(SIM_API + "/api/state")
-            eq = _num(st.get("equity"))
-            avail = eq
+            prof = _get(SIM_API + "/api/profile")
+            asset = prof.get("asset") if isinstance(prof.get("asset"), dict) else {}
+            eq = _num(asset.get("total"))
+            avail = _num(asset.get("available")) or eq
         if eq is not None:
             out.update({"ok": True, "equity": eq, "available": avail,
                         "source": "8788 模拟盘",
