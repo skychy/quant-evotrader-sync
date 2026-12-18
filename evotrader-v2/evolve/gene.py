@@ -45,6 +45,13 @@ EXIT_LIMITS = {
     "partial_close_r": (0.0, 0.6),    # 1.5R 时平掉该比例仓位（0=不平，纯追踪）
     "chandelier_atr": (1.0, 3.0),     # 剩余仓位的 ATR 吊灯追踪倍数
 }
+# 可选半仓出场字段（原版 Self-Evolving_Trader 规则）：只在基因显式携带时
+# 才写入 normalize 结果；默认不落字段，旧基因指纹与演化行为完全不变。
+OPTIONAL_EXIT_LIMITS = {
+    "tp1_pct": (0.0, 0.30),         # 第一段止盈（平半仓）
+    "tp2_pct": (0.0, 0.30),         # 第二段止盈（剩半仓；缺省按原 tp_pct）
+    "partial_tp_ratio": (0.0, 1.0), # TP1 平仓比例，0=旧出场逻辑
+}
 RISK_LIMITS = {"risk_pct": (0.002, 0.05)}
 
 
@@ -124,6 +131,22 @@ def normalize(gene: Any) -> tuple[dict, list[str]]:
             val = default
             fixes.append(f"exit.{key} 非法，取默认 {default}")
         exit_cfg[key] = val
+
+    # 半仓出场字段：显式携带才保留（默认关闭，不改任何现有基因形状）。
+    for key, (lo, hi) in OPTIONAL_EXIT_LIMITS.items():
+        if key not in exit_raw:
+            continue
+        try:
+            exit_cfg[key] = _clip_num(exit_raw[key], lo, hi, False)
+        except (TypeError, ValueError):
+            fixes.append(f"exit.{key} 非法，已忽略")
+    # 一致性兜底：给了 tp2 没给 tp1 → TP1 按半程；只给 tp1 → TP2 至少不低于 TP1。
+    if exit_cfg.get("partial_tp_ratio", 0) > 0:
+        if not exit_cfg.get("tp1_pct") and exit_cfg.get("tp2_pct"):
+            exit_cfg["tp1_pct"] = round(float(exit_cfg["tp2_pct"]) / 2.0, 6)
+        if not exit_cfg.get("tp2_pct") and exit_cfg.get("tp1_pct"):
+            exit_cfg["tp2_pct"] = max(float(exit_cfg.get("tp_pct") or 0),
+                                      float(exit_cfg["tp1_pct"]))
 
     sizing_raw = gene.get("sizing") if isinstance(gene.get("sizing"), dict) else {}
     try:
@@ -272,9 +295,14 @@ def describe(gene: dict) -> str:
     e = gene["entry"]
     p = ",".join(f"{k}={v}" for k, v in e["params"].items())
     x = gene["exit"]
+    extra = ""
+    if x.get("partial_tp_ratio"):
+        extra = (f" | tp1={float(x.get('tp1_pct') or x['tp_pct'] / 2):.3f} "
+                 f"tp2={float(x.get('tp2_pct') or x['tp_pct']):.3f} "
+                 f"half={float(x['partial_tp_ratio']):.2f}")
     return (f"{gene.get('name')} | {e['type']}({p}) | {gene['direction']} | "
             f"sl={x['sl_pct']:.3f} tp={x['tp_pct']:.3f} trail={x['trail_pct']:.3f} "
-            f"hold<={x['max_hold_bars']} risk={gene['sizing']['risk_pct']:.3f}")
+            f"hold<={x['max_hold_bars']} risk={gene['sizing']['risk_pct']:.3f}{extra}")
 
 
 # ---------- 种子基因 ----------

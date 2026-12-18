@@ -114,6 +114,9 @@ class EvolutionEngine:
         self._data_loader = data_loader or M.load_bars
         # E4：累计评估基因次数（纯披露，不影响冠军选择）
         self._eval_count = 0
+        # paper/sim 半仓出场状态（仅内存，不落盘、不碰 8788 state.json）。
+        # 重启后无状态则不猜持仓、不补发半仓单，安全降级为旧行为。
+        self._paper_partial_state: dict[str, dict] = {}
 
         self._notifier = notifier
         self._llm_client = llm_client
@@ -1055,106 +1058,18 @@ class EvolutionEngine:
     def _paper_forward(self, gene: dict, bars: list[dict]) -> dict:
         """按回测同规则，用最新行情做一次纸面成交推演（不触达交易所）。
 
-        与 run_segment 规则一致：_signals 逐根收盘、开盘成交、止盈止损、
-        最大持仓、信号反手。只是把结果记账，不发送任何请求。
+        直接复用 backtest.run_segment，保证回测与 paper 账本同一套出场逻辑
+        （含原版 TP1 半仓出场：TP1 平 ratio、剩仓保留原始 sl 扛到 TP2）。
+        纯计算，不发送任何请求、不调用任何大模型。
         """
-        from .backtest import _signals, BacktestCfg
+        from .backtest import run_segment, BacktestCfg
         gene = copy.deepcopy(gene)
         cfg = BacktestCfg(initial_equity=self.cfg.live.paper_initial_equity)
-        sig = _signals(gene, bars)
-        exit_cfg = gene["exit"]
-        sl_pct = float(exit_cfg["sl_pct"])
-        tp_pct = float(exit_cfg["tp_pct"])
-        trail_pct = float(exit_cfg["trail_pct"])
-        max_hold = int(exit_cfg["max_hold_bars"])
-        risk_pct = float(gene["sizing"]["risk_pct"])
-        equity = float(cfg.initial_equity)
-        pos: dict | None = None
-        trades: list[dict] = []
-        n = len(bars)
-        for i in range(n):
-            bar = bars[i]
-            if pos is not None:
-                side = pos["side"]
-                hit_sl = (bar["l"] <= pos["sl"]) if side == "long" else (bar["h"] >= pos["sl"])
-                hit_tp = (pos["tp"] is not None and
-                          ((bar["h"] >= pos["tp"]) if side == "long" else (bar["l"] <= pos["tp"])))
-                gap_stop = (bar["o"] <= pos["sl"]) if side == "long" else (bar["o"] >= pos["sl"])
-                gap_tp = pos["tp"] is not None and (
-                    (bar["o"] >= pos["tp"]) if side == "long" else (bar["o"] <= pos["tp"]))
-                exit_px = None
-                reason = ""
-                if gap_stop:
-                    exit_px, reason = bar["o"], "stop_gap"
-                elif gap_tp:
-                    exit_px, reason = bar["o"], "take_profit_gap"
-                elif hit_sl:
-                    exit_px, reason = pos["sl"], "stop_loss"
-                elif hit_tp:
-                    exit_px, reason = pos["tp"], "take_profit"
-                elif i - pos["entry_idx"] >= max_hold:
-                    exit_px, reason = bar["c"], "max_hold"
-                elif sig[i] != 0 and ((side == "long" and sig[i] < 0) or
-                                      (side == "short" and sig[i] > 0)):
-                    exit_px, reason = bar["c"], "signal_flip"
-                if exit_px is not None:
-                    if side == "long":
-                        gross = (exit_px - pos["entry"]) * pos["qty"]
-                    else:
-                        gross = (pos["entry"] - exit_px) * pos["qty"]
-                    fee = (pos["entry"] + exit_px) * pos["qty"] * cfg.fee_bps / 10000.0
-                    equity += gross - fee
-                    trades.append({
-                        "side": side, "entry": round(pos["entry"], 6),
-                        "exit": round(exit_px, 6), "qty": round(pos["qty"], 6),
-                        "pnl": round(gross - fee, 6), "reason": reason,
-                        "entry_t": pos["t"], "exit_t": bar["t"],
-                        "bars_held": i - pos["entry_idx"]})
-                    pos = None
-                elif trail_pct > 0:
-                    if side == "long":
-                        pos["peak"] = max(pos["peak"], bar["h"])
-                        trail_sl = pos["peak"] * (1 - trail_pct)
-                        if trail_sl > pos["sl"] and trail_sl < bar["c"] * 1.5:
-                            pos["sl"] = trail_sl
-                    else:
-                        pos["peak"] = min(pos["peak"], bar["l"])
-                        trail_sl = pos["peak"] * (1 + trail_pct)
-                        if trail_sl < pos["sl"] and trail_sl > bar["c"] * 0.5:
-                            pos["sl"] = trail_sl
-            if pos is None and sig[i] != 0 and i + 1 < n:
-                raw = bars[i + 1]["o"]
-                entry_px = raw * (1 + cfg.slippage_bps / 10000.0)
-                side = "long" if sig[i] > 0 else "short"
-                risk_amount = max(equity, 1e-9) * risk_pct
-                stop_dist = entry_px * sl_pct
-                qty = risk_amount / max(stop_dist, 1e-9)
-                notional_cap = max(equity, 1e-9) * 5.0
-                if qty * entry_px > notional_cap:
-                    qty = notional_cap / max(entry_px, 1e-9)
-                pos = {
-                    "side": side, "entry": entry_px, "entry_idx": i + 1,
-                    "t": bars[i + 1]["t"],
-                    "sl": entry_px * (1 - sl_pct) if side == "long" else entry_px * (1 + sl_pct),
-                    "tp": (entry_px * (1 + tp_pct)) if (side == "long" and tp_pct > 0)
-                          else ((entry_px * (1 - tp_pct)) if (side == "short" and tp_pct > 0) else None),
-                    "peak": entry_px, "qty": qty}
-        if pos is not None:
-            exit_px = bars[-1]["c"]
-            if pos["side"] == "long":
-                gross = (exit_px - pos["entry"]) * pos["qty"]
-            else:
-                gross = (pos["entry"] - exit_px) * pos["qty"]
-            fee = (pos["entry"] + exit_px) * pos["qty"] * cfg.fee_bps / 10000.0
-            equity += gross - fee
-            trades.append({
-                "side": pos["side"], "entry": round(pos["entry"], 6),
-                "exit": round(exit_px, 6), "qty": round(pos["qty"], 6),
-                "pnl": round(gross - fee, 6), "reason": "data_end",
-                "entry_t": pos["t"], "exit_t": bars[-1]["t"],
-                "bars_held": n - 1 - pos["entry_idx"]})
-        return {"equity": round(equity, 4),
-                "return_pct": round((equity / float(cfg.initial_equity) - 1.0) * 100.0, 4),
+        res = run_segment(gene, bars, cfg)
+        trades = [t.as_dict() for t in res.trades]
+        return {"equity": round(res.equity_curve[-1] if res.equity_curve
+                                else float(cfg.initial_equity), 4),
+                "return_pct": round(res.return_pct, 4),
                 "trades": trades, "n_trades": len(trades)}
 
     def _paper_broker_step(self, top: dict, bars: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -1164,9 +1079,10 @@ class EvolutionEngine:
         本方法只以 confirm="" 调用 broker（绝不传 LIVE 确认词）；env=live 时上层已拦截。
         返回 (本次订单事件列表含 broker 回执, 下单后 positions() 快照)。
         """
-        from .backtest import _signals
+        from .backtest import _signals, partial_exit_plan
         sig = _signals(top["gene"], bars)
         last_sig = sig[-1] if sig else 0
+        gene = top["gene"]
         lv = self.cfg.live
         events: list[dict] = []
         sym = str(self._broker.symbol).upper()
@@ -1186,6 +1102,46 @@ class EvolutionEngine:
                 self._emit("paper_order", generation=self.generation,
                            action="close_flip", side=p_side, gene=gene_name)
                 open_pos = None
+                self._paper_partial_state.pop(sym, None)
+
+        # 原版半仓出场：TP1 先平 ratio 仓，剩仓保留原始 sl 扛到 TP2。
+        # 仅 paper + env=sim；绝不改止损、绝不调用任何模型、绝不碰 live。
+        st = self._paper_partial_state.get(sym)
+        if open_pos is not None and st is not None and not st.get("done"):
+            pqty = 0.0
+            for attr in ("qty", "contracts", "size", "amount"):
+                try:
+                    pqty = float(getattr(open_pos, attr, 0) or 0)
+                except (TypeError, ValueError):
+                    pqty = 0.0
+                if pqty > 0:
+                    break
+            expected_left = float(st["qty"]) * (1.0 - float(st["ratio"]))
+            if pqty > 0 and pqty <= expected_left * (1 + 1e-6):
+                st["done"] = True  # 已平过半仓（例如进程重启后回读）
+            if not st["done"]:
+                last = bars[-1]
+                hit_tp1 = ((float(last["h"]) >= st["tp1"]) if st["side"] == "long"
+                           else (float(last["l"]) <= st["tp1"]))
+                if hit_tp1:
+                    close_qty = (pqty if pqty > 0 else float(st["qty"])) * float(st["ratio"])
+                    close_side = "sell" if st["side"] == "long" else "buy"
+                    result = self._broker.place_market(
+                        close_side, close_qty,
+                        client_id=f"evo-paper-tp1-{self.generation}",
+                        price_hint=st["tp1"], confirm="", reduce_only=True,
+                        skip_risk=True)
+                    events.append({"action": "tp1_partial", "side": st["side"],
+                                   "qty": round(close_qty, 6), "price": st["tp1"],
+                                   "tp2": st["tp2"], "sl": st["sl"],
+                                   "gene": gene_name, "result": _plain_snapshot(result),
+                                   "note": "TP1 平半仓；剩仓保留原始止损，不移动保本"})
+                    self._emit("paper_order", generation=self.generation,
+                               action="tp1_partial", side=st["side"],
+                               qty=round(close_qty, 6), gene=gene_name)
+                    st["done"] = True
+        if open_pos is None:
+            self._paper_partial_state.pop(sym, None)
 
         # 无持仓且新信号 → 开仓（权益只读同步自 8788；paper/sim 双校验通过，跳过 broker 本地护栏）
         if open_pos is None and side_txt:
@@ -1211,6 +1167,19 @@ class EvolutionEngine:
                            "result": _plain_snapshot(result)})
             self._emit("paper_order", generation=self.generation,
                        action="open", side=side_txt, qty=round(qty, 6), gene=gene_name)
+            # 仅当基因启用半仓计划时记录；内存态，重启不猜持仓、不补单。
+            plan = partial_exit_plan(gene)
+            if plan is not None:
+                sl_pct = float(gene["exit"]["sl_pct"])
+                sign = 1.0 if last_sig > 0 else -1.0
+                self._paper_partial_state[sym] = {
+                    "side": side_txt, "qty": qty, "ratio": plan["ratio"],
+                    "entry": price,
+                    "tp1": price * (1 + sign * plan["tp1_pct"]),
+                    "tp2": price * (1 + sign * plan["tp2_pct"]),
+                    "sl": price * (1 - sign * sl_pct),
+                    "gene": gene_name, "done": False,
+                }
 
         positions_snap = [_plain_snapshot(p) for p in self._broker.positions()]
         return events, positions_snap

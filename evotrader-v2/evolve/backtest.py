@@ -25,6 +25,9 @@ class BacktestCfg:
     fee_bps: float = 5.0          # 单边手续费
     slippage_bps: float = 1.0     # 单边滑点
     initial_equity: float = 1000.0
+    # 原版 Self-Evolving_Trader 半仓出场总开关。默认关：旧基因/旧调用完全不变。
+    # 基因显式带 tp1_pct/tp2_pct 或 partial_tp_ratio>0 时自动启用，无需改 evolve_config.json。
+    partial_tp_enabled: bool = False
 
 
 @dataclass
@@ -41,11 +44,13 @@ class Trade:
     fees: float
     reason: str
     equity_after: float
+    qty: float = 1.0
 
     def as_dict(self) -> dict:
         return {
             "side": self.side, "entry_t": self.entry_t, "exit_t": self.exit_t,
             "entry": round(self.entry, 6), "exit": round(self.exit, 6),
+            "qty": round(self.qty, 6),
             "bars_held": self.bars_held, "pnl": round(self.pnl, 4),
             "fees": round(self.fees, 4), "reason": self.reason,
             "equity_after": round(self.equity_after, 4),
@@ -140,6 +145,44 @@ def _apply_slippage(price: float, side: str, bps: float, *, entering: bool) -> f
     return price * (1 + rate) if entering else price * (1 - rate)
 
 
+def partial_exit_plan(gene: dict, cfg: BacktestCfg | None = None) -> dict | None:
+    """解析半仓出场计划（纯计算，不调用任何大模型）。
+
+    规则（对齐原版 Self-Evolving_Trader README）：
+      - 基因带 tp1_pct/tp2_pct 或 partial_tp_ratio>0 → 自动启用；
+      - 未给两档 TP 时：TP1 = 原 tp_pct 的一半，TP2 = 原 tp_pct；
+      - TP1 只平 ratio 比例（默认 0.5），剩仓保留原始 sl，绝不移动至保本。
+
+    返回 None 表示走原有出场逻辑（默认，兼容所有旧基因/旧调用）。
+    """
+    x = gene.get("exit") if isinstance(gene, dict) and isinstance(gene.get("exit"), dict) else {}
+    try:
+        tp_pct = float(x.get("tp_pct") or 0)
+        tp1_pct = float(x.get("tp1_pct") or 0)
+        tp2_pct = float(x.get("tp2_pct") or 0)
+        ratio = float(x.get("partial_tp_ratio") or 0)
+    except (TypeError, ValueError):
+        return None
+    enabled = bool(ratio > 0 or tp1_pct > 0 or tp2_pct > 0
+                   or (cfg is not None and cfg.partial_tp_enabled))
+    if not enabled:
+        return None
+    if ratio <= 0:
+        ratio = 0.5
+    ratio = max(0.05, min(0.95, ratio))
+    if tp1_pct <= 0 and tp2_pct <= 0:
+        if tp_pct <= 0:
+            return None
+        tp1_pct, tp2_pct = tp_pct / 2.0, tp_pct
+    elif tp1_pct <= 0:
+        tp1_pct = tp2_pct / 2.0
+    elif tp2_pct <= 0:
+        tp2_pct = max(tp_pct, tp1_pct)
+    if tp2_pct < tp1_pct:
+        tp2_pct = tp1_pct
+    return {"tp1_pct": float(tp1_pct), "tp2_pct": float(tp2_pct), "ratio": float(ratio)}
+
+
 def run_segment(gene: dict, bars: list[Bar],
                 cfg: BacktestCfg | None = None) -> SegmentResult:
     """在单段行情上回测一个基因。"""
@@ -155,31 +198,39 @@ def run_segment(gene: dict, bars: list[Bar],
     trail_pct = float(exit_cfg["trail_pct"])
     max_hold = int(exit_cfg["max_hold_bars"])
     risk_pct = float(gene["sizing"]["risk_pct"])
+    plan = partial_exit_plan(gene, cfg)
 
     equity = cfg.initial_equity
-    pos: dict | None = None   # side/entry/entry_idx/t/pct_sl/pct_tp/peak/qty/fees
+    pos: dict | None = None   # side/entry/entry_idx/sl/tp/tp1/tp2/peak/qty/fees
     equity_curve: list[float] = [equity]
     n = len(bars)
 
-    def close_position(exit_raw: float, idx: int, reason: str) -> None:
+    def close_position(exit_raw: float, idx: int, reason: str,
+                       *, fraction: float = 1.0) -> None:
+        """平仓；fraction<1 用于 TP1 半仓出场。止损永不因半仓出场被移动。"""
         nonlocal equity, pos
         assert pos is not None
+        qty = pos["qty"] * max(0.0, min(1.0, fraction))
+        if qty <= 1e-12:
+            return
         exit_px = _apply_slippage(exit_raw, pos["side"], cfg.slippage_bps, entering=False)
         if pos["side"] == "long":
-            gross = (exit_px - pos["entry"]) * pos["qty"]
+            gross = (exit_px - pos["entry"]) * qty
         else:
-            gross = (pos["entry"] - exit_px) * pos["qty"]
-        fee = (pos["entry"] + exit_px) * pos["qty"] * cfg.fee_bps / 10000.0
+            gross = (pos["entry"] - exit_px) * qty
+        fee = (pos["entry"] + exit_px) * qty * cfg.fee_bps / 10000.0
         equity += gross - fee
         result.trades.append(Trade(
             side=pos["side"], entry_idx=pos["entry_idx"], exit_idx=idx,
             entry_t=pos["t"], exit_t=bars[idx]["t"],
             entry=pos["entry"], exit=exit_px,
             bars_held=idx - pos["entry_idx"], pnl=gross - fee,
-            fees=pos["entry"] * pos["qty"] * cfg.fee_bps / 10000.0 + fee,
-            reason=reason, equity_after=equity,
+            fees=pos["entry"] * qty * cfg.fee_bps / 10000.0 + fee,
+            reason=reason, equity_after=equity, qty=qty,
         ))
-        pos = None
+        pos["qty"] -= qty
+        if pos["qty"] <= 1e-12:
+            pos = None
 
     def open_position(side: str, idx: int) -> None:
         nonlocal pos
@@ -192,11 +243,21 @@ def run_segment(gene: dict, bars: list[Bar],
         notional_cap = max(equity, 1e-9) * 5.0
         if qty * entry_px > notional_cap:
             qty = notional_cap / max(entry_px, 1e-9)
+        sl = (entry_px * (1 - sl_pct)) if side == "long" else (entry_px * (1 + sl_pct))
+        tp = (entry_px * (1 + tp_pct)) if (side == "long" and tp_pct > 0) else \
+             ((entry_px * (1 - tp_pct)) if (side == "short" and tp_pct > 0) else None)
+        def _level(pct: float):
+            if pct <= 0:
+                return None
+            return entry_px * (1 + pct) if side == "long" else entry_px * (1 - pct)
         pos = {
             "side": side, "entry": entry_px, "entry_idx": idx, "t": bars[idx]["t"],
-            "sl": entry_px * (1 - sl_pct) if side == "long" else entry_px * (1 + sl_pct),
-            "tp": (entry_px * (1 + tp_pct)) if (side == "long" and tp_pct > 0) else
-                  ((entry_px * (1 - tp_pct)) if (side == "short" and tp_pct > 0) else None),
+            "sl": sl,
+            "tp": tp,
+            # 半仓计划：tp1 先平 ratio，剩仓用 tp2 + 原始 sl 结算（绝不上移保本）
+            "tp1": _level(plan["tp1_pct"]) if plan else None,
+            "tp2": _level(plan["tp2_pct"]) if plan else None,
+            "partial_done": False,
             "peak": entry_px, "qty": qty,
         }
 
@@ -205,40 +266,64 @@ def run_segment(gene: dict, bars: list[Bar],
 
         if pos is not None:
             side = pos["side"]
-            hit_sl = (bar["l"] <= pos["sl"]) if side == "long" else (bar["h"] >= pos["sl"])
-            hit_tp = (pos["tp"] is not None and
-                      ((bar["h"] >= pos["tp"]) if side == "long" else (bar["l"] <= pos["tp"])))
-            # 跳空：开盘已越过止损（更差）或止盈（更好）
-            gap_stop = (bar["o"] <= pos["sl"]) if side == "long" else (bar["o"] >= pos["sl"])
-            gap_tp = pos["tp"] is not None and (
-                (bar["o"] >= pos["tp"]) if side == "long" else (bar["o"] <= pos["tp"]))
 
+            def _hit(price: float | None) -> bool:
+                if price is None:
+                    return False
+                return (bar["h"] >= price) if side == "long" else (bar["l"] <= price)
+
+            def _gap_stop(price: float) -> bool:
+                return (bar["o"] <= price) if side == "long" else (bar["o"] >= price)
+
+            def _gap_tp(price: float | None) -> bool:
+                if price is None:
+                    return False
+                return (bar["o"] >= price) if side == "long" else (bar["o"] <= price)
+
+            gap_stop = _gap_stop(pos["sl"])
+            hit_sl_before = (bar["l"] <= pos["sl"]) if side == "long" else (bar["h"] >= pos["sl"])
             if gap_stop:
                 close_position(bar["o"], i, "stop_gap")
-            elif gap_tp:
-                close_position(bar["o"], i, "take_profit_gap")
-            elif hit_sl:
-                # 同根同时触及止损与止盈时保守按止损
+            elif hit_sl_before:
+                # 无 tick 排序数据时，同根同时触 SL/TP 保守按止损（原版同款）。
                 close_position(pos["sl"], i, "stop_loss")
-            elif hit_tp:
-                close_position(pos["tp"], i, "take_profit")
-            elif i - pos["entry_idx"] >= max_hold:
-                close_position(bar["c"], i, "max_hold")
-            elif sig[i] != 0 and ((side == "long" and sig[i] < 0) or
-                                  (side == "short" and sig[i] > 0)):
-                close_position(bar["c"], i, "signal_flip")
-            elif trail_pct > 0:
-                # 用本根极值更新峰值（只影响下一根判定，避免同根自触发）
-                if side == "long":
-                    pos["peak"] = max(pos["peak"], bar["h"])
-                    trail_sl = pos["peak"] * (1 - trail_pct)
-                    if trail_sl > pos["sl"] and trail_sl < bar["c"] * 1.5:
-                        pos["sl"] = trail_sl
-                else:
-                    pos["peak"] = min(pos["peak"], bar["l"])
-                    trail_sl = pos["peak"] * (1 + trail_pct)
-                    if trail_sl < pos["sl"] and trail_sl > bar["c"] * 0.5:
-                        pos["sl"] = trail_sl
+            else:
+                # ① TP1 只平 ratio 仓；② 剩仓保留原始 sl 扛到 TP2，绝不移动止损至保本。
+                if (plan is not None and not pos["partial_done"]
+                        and pos["tp1"] is not None and _hit(pos["tp1"])):
+                    tp1_gap = _gap_tp(pos["tp1"])
+                    close_position(bar["o"] if tp1_gap else pos["tp1"], i,
+                                   "tp1_partial_gap" if tp1_gap else "tp1_partial",
+                                   fraction=plan["ratio"])
+                    if pos is not None:
+                        pos["partial_done"] = True
+                if pos is not None:
+                    target = pos["tp2"] if (plan is not None and pos["partial_done"]) else pos["tp"]
+                    hit_sl = (bar["l"] <= pos["sl"]) if side == "long" else (bar["h"] >= pos["sl"])
+                    if _gap_tp(target):
+                        close_position(bar["o"], i, "take_profit_gap")
+                    elif hit_sl:
+                        close_position(pos["sl"], i, "stop_loss")
+                    elif _hit(target):
+                        close_position(target, i, "take_profit")
+                    elif i - pos["entry_idx"] >= max_hold:
+                        close_position(bar["c"], i, "max_hold")
+                    elif sig[i] != 0 and ((side == "long" and sig[i] < 0) or
+                                          (side == "short" and sig[i] > 0)):
+                        close_position(bar["c"], i, "signal_flip")
+                    # 半仓已出后禁用追踪上移保本，剩仓只用原始 stoploss 扛到 TP2。
+                    elif trail_pct > 0 and not (plan is not None and pos["partial_done"]):
+                        # 用本根极值更新峰值（只影响下一根判定，避免同根自触发）
+                        if side == "long":
+                            pos["peak"] = max(pos["peak"], bar["h"])
+                            trail_sl = pos["peak"] * (1 - trail_pct)
+                            if trail_sl > pos["sl"] and trail_sl < bar["c"] * 1.5:
+                                pos["sl"] = trail_sl
+                        else:
+                            pos["peak"] = min(pos["peak"], bar["l"])
+                            trail_sl = pos["peak"] * (1 + trail_pct)
+                            if trail_sl < pos["sl"] and trail_sl > bar["c"] * 0.5:
+                                pos["sl"] = trail_sl
 
         # 结算浮盈后做开仓判断：信号在 i，成交在 i+1 根开盘
         unrealized = 0.0
@@ -316,6 +401,7 @@ def shadow_cost_backtest(gene: dict, segments: list[list[Bar]],
         fee_bps=float(cfg.fee_bps) * max(0.0, float(fee_mult)),
         slippage_bps=float(cfg.slippage_bps) * max(0.0, float(slip_mult)),
         initial_equity=float(cfg.initial_equity),
+        partial_tp_enabled=bool(cfg.partial_tp_enabled),
     )
     results = [run_segment(gene, seg, stressed) for seg in (segments or [])]
     return summarize(results)
