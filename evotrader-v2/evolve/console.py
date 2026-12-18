@@ -28,7 +28,7 @@ LINKS = {
 _ENDPOINTS = {
     "state": "/api/state",
     "pnl": "/api/pnl",
-    "trades": "/api/trades?limit=20",
+    "trades": "/api/trades?limit=50",
     "risk_budget": "/api/risk/budget",
     "risk_rules": "/api/risk/rules",
 }
@@ -197,9 +197,10 @@ class ConsoleClient:
         trade_view = {
             "stats": stats_view,
             "recent": [
-                _pick(t, ("slot", "symbol", "side", "entry", "exit", "net",
-                          "win", "reason_label", "source_label", "closed_at"))
-                for t in (trades.get("trades") or [])[:10] if isinstance(t, dict)
+                _pick(t, ("slot", "symbol", "side", "qty", "entry", "exit",
+                          "net", "win", "reason_label", "source_label",
+                          "closed_at", "opened_at", "hold_sec"))
+                for t in (trades.get("trades") or [])[:30] if isinstance(t, dict)
             ],
             "open_positions": len(trades.get("open_positions") or []),
         }

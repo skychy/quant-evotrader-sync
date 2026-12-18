@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/evolve/evolve.css?v=20261218-cssdark" />
+  <link rel="stylesheet" href="/evolve/evolve.css?v=20261219-trades" />
 </head>
 <body>
   <header class="topbar">
@@ -206,8 +206,9 @@
     <section class="card console-card span2">
       <div class="card-head">
         <h2>控制台账户概览 <span class="tag">只读</span></h2>
-        <div class="console-links">
-          <a href="http://127.0.0.1:8788/positions" target="_blank" rel="noopener">仓位</a><a href="http://127.0.0.1:8788/trades" target="_blank" rel="noopener">成交</a><a href="http://127.0.0.1:8788/pnl" target="_blank" rel="noopener">盈亏</a><a href="http://127.0.0.1:8788/risk" target="_blank" rel="noopener">风控</a><a href="http://127.0.0.1:8788/profile" target="_blank" rel="noopener">配置</a>
+        <div class="console-links" id="console-tabs">
+          <button type="button" class="console-tab active" data-console-tab="trades">成交明细</button>
+          <button type="button" class="console-tab" data-console-tab="overview">账户概览</button>
         </div>
         <span id="console-state" class="chip">—</span>
       </div>
@@ -378,6 +379,6 @@
     </div>
   </div>
 
-  <script src="/evolve/evolve.js?v=20261218-papertext"></script>
+  <script src="/evolve/evolve.js?v=20261219-trades"></script>
 </body>
 </html>

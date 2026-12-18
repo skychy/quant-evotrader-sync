@@ -960,9 +960,34 @@
       (cls || "") + '">' + esc(value) + '</b></div>';
   }
 
+  var lastConsole = null;
+  var consoleTab = "trades";  // trades=成交明细（默认） | overview=账户概览
+
+  function reasonLabel(reason) {
+    var map = {
+      take_profit: "策略止盈", tp1_partial: "策略止盈(部分)",
+      take_profit_gap: "策略止盈", tp1_partial_gap: "策略止盈(部分)",
+      stop_loss: "策略止损", stop_gap: "策略止损",
+      signal_flip: "信号反手平仓", max_hold: "超时平仓",
+      manual: "手动平仓", close_flip: "信号反手平仓"
+    };
+    return map[reason] || (reason ? "自动平仓(" + reason + ")" : "自动平仓");
+  }
+
   function renderConsole(c) {
+    lastConsole = c;
+    drawConsoleBody();
+  }
+
+  function drawConsoleBody() {
+    var c = lastConsole;
     var chip = $("console-state");
     var body = $("console-body");
+    var tabs = document.querySelectorAll("[data-console-tab]");
+    for (var ti = 0; ti < tabs.length; ti++) {
+      tabs[ti].classList.toggle("active",
+        tabs[ti].getAttribute("data-console-tab") === consoleTab);
+    }
     if (!c || (c.ok === false && c.error)) {
       chip.textContent = "不可达";
       chip.className = "chip err";
@@ -978,55 +1003,121 @@
       chip.textContent = "在线 · 只读" + (c.cached ? " · 缓存 " + c.age_sec + "s" : "");
       chip.className = "chip ok";
     }
+    var errNote = "";
+    if (c.errors && Object.keys(c.errors).length) {
+      errNote = '<p class="hint">部分接口失败：' + esc(
+        Object.keys(c.errors).map(function (k) {
+          return k + "（" + c.errors[k] + "）";
+        }).join("；")) + '</p>';
+    }
+    if (consoleTab === "trades") {
+      drawTradesTab(c, body, errNote);
+    } else {
+      drawOverviewTab(c, body, errNote);
+    }
+  }
+
+  // 持仓区：优先展示 8788 实时持仓，并标注当前出场规则（无分仓挂单）
+  function consolePositionsHtml(c, full) {
+    var state = c.state || {};
+    var positions = state.positions || [];
+    var rows = positions.map(function (p) {
+      var side = p.side || p.position_side || "-";
+      return "<tr><td>" + esc(p.symbol || "-") + "</td><td>" + esc(side) +
+        "</td><td>" + esc(fmt(p.qty, 4)) + "</td><td>" + esc(fmt(p.entry, 2)) +
+        "</td><td>" + esc(fmt(p.mark, 2)) +
+        "</td><td class=\"" + signCls(p.unrealized) + "\">" +
+        esc(fmt(p.unrealized, 2)) + "</td></tr>";
+    }).join("");
+    if (!rows) rows = '<tr><td colspan="6" class="empty">无持仓</td></tr>';
+    var head = '<thead><tr><th>标的</th><th>方向</th><th>数量</th><th>开仓价</th>' +
+      '<th>标记价</th><th>未实现</th></tr></thead><tbody>' + rows + '</tbody>';
+    var note = '<p class="hint">当前未启用分仓挂单：SL 1.2% / TP 3.5% / 96 根超时 / 信号反手全平；' +
+      '交易所无真实挂单，出场由回测逐根按价格判定。</p>';
+    if (full) {
+      return '<div><h4>持仓 · 8788 实时</h4><div class="table-wrap"><table>' +
+        head + '</table></div>' + note + '</div>';
+    }
+    return '<div class="pos-strip"><b>持仓 · 8788 实时</b> ' +
+      esc(positions.length) + ' 个 · ' + esc(fmt(
+        positions.reduce(function (a, p) { return a + (Number(p.qty) || 0); }, 0), 4)) +
+      ' 张</div>' + note;
+  }
+
+  // 成交明细（默认）：完整字段表格
+  function drawTradesTab(c, body, errNote) {
+    var trades = c.trades || {};
+    var stats = trades.stats || {};
+    var recent = trades.recent || [];
+    var winPct = typeof stats.win_rate_pct === "number"
+      ? stats.win_rate_pct : ratioPct(stats.win_rate, 1);
+    var tradeCount = typeof stats.count === "number" ? stats.count : stats.trades;
+    if (typeof tradeCount !== "number") tradeCount = recent.length;
+    var summary = '<div class="console-stats">' +
+      cstatHtml("总成交", fmt(tradeCount, 0) + " 笔") +
+      cstatHtml("胜 / 负", fmt(stats.wins, 0) + " / " + fmt(stats.losses, 0)) +
+      cstatHtml("胜率", (winPct === null ? "-" : fmt(winPct, 1) + "%")) +
+      cstatHtml("净盈亏", fmt(stats.net, 2), signCls(stats.net)) +
+      cstatHtml("已展示", fmt(recent.length, 0) + " / " + fmt(tradeCount, 0) + " 笔") +
+      cstatHtml("数据源", "8788 模拟盘") + '</div>';
+
+    var rows = recent.map(function (t) {
+      var reason = t.reason_label || reasonLabel(t.reason);
+      return "<tr><td>" + esc(t.symbol || "-") + "</td><td>" + esc(t.side || "-") +
+        "</td><td>" + esc(fmt(t.qty, 4)) + "</td><td>" + esc(fmt(t.entry, 2)) +
+        "</td><td>" + esc(fmt(t.exit, 2)) +
+        "</td><td class=\"" + signCls(t.net) + "\">" + esc(fmt(t.net, 2)) +
+        "</td><td>" + (t.win ? '<span class="pos">盈</span>' : '<span class="neg">亏</span>') +
+        "</td><td>" + esc(reason) + "</td><td>" + esc(fmtTime(t.closed_at)) +
+        "</td></tr>";
+    }).join("");
+    if (!rows) rows = '<tr><td colspan="9" class="empty">暂无成交明细</td></tr>';
+
+    body.innerHTML = summary +
+      consolePositionsHtml(c, false) +
+      '<h4 class="trade-h">成交明细（最近 ' + esc(recent.length) + ' 笔）</h4>' +
+      '<div class="table-wrap"><table class="trade-detail-table">' +
+      '<thead><tr><th>标的</th><th>方向</th><th>数量</th><th>开仓价</th><th>平仓价</th>' +
+      '<th>净盈亏</th><th>结果</th><th>平仓原因</th><th>时间</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' + errNote +
+      '<p class="hint">聚合自 8788 只读接口（服务端带令牌，浏览器不可见），本页直接展示，无需跳转。</p>';
+  }
+
+  // 账户概览：统计卡 + 持仓 + 最近成交简表 + 风控说明
+  function drawOverviewTab(c, body, errNote) {
     var state = c.state || {};
     var pnl = c.pnl || {};
     var trades = c.trades || {};
     var stats = trades.stats || {};
     var budget = c.risk_budget || {};
     var rules = c.risk_rules || {};
-    var positions = state.positions || [];
     var pnlPct = typeof pnl.pct_points === "number"
       ? pnl.pct_points : ratioPct(pnl.pct, 2);
     var budgetPct = typeof budget.pct_points === "number"
       ? budget.pct_points : ratioPct(budget.pct, 2);
     var winPct = typeof stats.win_rate_pct === "number"
       ? stats.win_rate_pct : ratioPct(stats.win_rate, 1);
-    var tradeCount = stats.count;
-    if (typeof tradeCount !== "number") tradeCount = stats.trades;
-    if (typeof tradeCount !== "number" &&
-        (typeof stats.wins === "number" || typeof stats.losses === "number")) {
-      tradeCount = (stats.wins || 0) + (stats.losses || 0);
-    }
+    var tradeCount = typeof stats.count === "number" ? stats.count : stats.trades;
     var gate = rules.entry_gate_text || gateText(rules.entry_gate);
 
     var statsHtml = [
       cstatHtml("账户权益", fmt(state.equity, 2)),
       cstatHtml("总盈亏", fmt(pnl.total, 2) +
-        (pnlPct !== null ? " (" + fmt(pnlPct, 2) + "%)" : ""),
-        signCls(pnl.total)),
+        (pnlPct !== null ? " (" + fmt(pnlPct, 2) + "%)" : ""), signCls(pnl.total)),
       cstatHtml("已实现 / 未实现", fmt(pnl.realized, 2) + " / " + fmt(pnl.unrealized, 2),
         signCls(pnl.unrealized)),
       cstatHtml("风控预算", fmt(budget.amount, 2) +
         (budgetPct !== null ? " (" + fmt(budgetPct, 2) + "%)" : "")),
       cstatHtml("成交", fmt(tradeCount, 0) + " 笔 · 胜率 " +
         (winPct === null ? "-" : fmt(winPct, 1) + "%")),
-      cstatHtml("持仓", String(positions.length), "")
+      cstatHtml("持仓", String((state.positions || []).length), "")
     ].join("");
 
-    var posRows = positions.map(function (p) {
-      return "<tr><td>" + esc(p.symbol || "-") + "</td><td>" + esc(p.side || "-") +
-        "</td><td>" + esc(fmt(p.qty, 4)) + "</td><td>" + esc(fmt(p.entry, 2)) +
-        "</td><td>" + esc(fmt(p.mark, 2)) +
-        "</td><td class=\"" + signCls(p.unrealized) + "\">" +
-        esc(fmt(p.unrealized, 2)) + "</td></tr>";
-    }).join("");
-    if (!posRows) posRows = '<tr><td colspan="6" class="empty">无持仓</td></tr>';
-
-    var tradeRows = (trades.recent || []).map(function (t) {
+    var tradeRows = (trades.recent || []).slice(0, 10).map(function (t) {
       return "<tr><td>" + esc(t.symbol || "-") + "</td><td>" + esc(t.side || "-") +
         "</td><td class=\"" + signCls(t.net) + "\">" + esc(fmt(t.net, 2)) +
         "</td><td>" + (t.win ? '<span class="pos">盈</span>' : '<span class="neg">亏</span>') +
-        "</td><td>" + esc(t.reason_label || "-") + "</td><td>" +
+        "</td><td>" + esc(t.reason_label || reasonLabel(t.reason)) + "</td><td>" +
         esc(fmtTime(t.closed_at)) + "</td></tr>";
     }).join("");
     if (!tradeRows) tradeRows = '<tr><td colspan="6" class="empty">暂无成交</td></tr>';
@@ -1039,21 +1130,9 @@
         (budget.overridden ? " · 预算被覆盖" : "") +
         (rules.env ? " · env " + esc(rules.env) : "") + '</p>';
     }
-    var errNote = "";
-    if (c.errors && Object.keys(c.errors).length) {
-      errNote = '<p class="hint">部分接口失败：' + esc(
-        Object.keys(c.errors).map(function (k) {
-          return k + "（" + c.errors[k] + "）";
-        }).join("；")) + '</p>';
-    }
-
-    body.innerHTML =
-      '<div class="console-stats">' + statsHtml + '</div>' +
+    body.innerHTML = '<div class="console-stats">' + statsHtml + '</div>' +
       '<div class="console-grid">' +
-        '<div><h4>持仓</h4><div class="table-wrap"><table>' +
-          '<thead><tr><th>标的</th><th>方向</th><th>数量</th><th>开仓价</th>' +
-          '<th>标记价</th><th>未实现</th></tr></thead>' +
-          '<tbody>' + posRows + '</tbody></table></div></div>' +
+        consolePositionsHtml(c, true) +
         '<div><h4>最近成交</h4><div class="table-wrap"><table>' +
           '<thead><tr><th>标的</th><th>方向</th><th>净盈亏</th><th>结果</th>' +
           '<th>原因</th><th>时间</th></tr></thead>' +
@@ -1419,6 +1498,14 @@
         btn.disabled = false;
       });
   });
+
+  var consoleTabs = document.querySelectorAll("[data-console-tab]");
+  for (var ct = 0; ct < consoleTabs.length; ct++) {
+    consoleTabs[ct].addEventListener("click", function () {
+      consoleTab = this.getAttribute("data-console-tab");
+      drawConsoleBody();
+    });
+  }
 
   refreshAll();
   refreshConsole();
