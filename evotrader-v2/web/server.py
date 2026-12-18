@@ -83,7 +83,15 @@ def _warmup_cold_paths():
     失败静默，绝不影响服务可用性。
     """
     import time
-    time.sleep(0.5)  # 让主引擎启动线程先跑，避免初始化争抢
+    # 关键冷点：equity_sync 首次 import（account_snapshot ~5.7s）必须在
+    # 对外接流量前吸收，故在后台线程第一时间同步跑，不 sleep。
+    try:
+        from evolve import equity_sync as _EQ
+        from evolve.server import get_shared_engine as _gse
+        _eng = _gse(EVO_CONFIG_PATH)
+        _EQ.account_snapshot(_eng.cfg.mode, sandbox=bool(_eng.cfg.live.sandbox))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warmup] account cold failed: {exc}", flush=True)
     jobs = (
         ("status", lambda: _evo_route(
             "GET", "/api/evolve/status", {}, None, config_path=EVO_CONFIG_PATH)),
