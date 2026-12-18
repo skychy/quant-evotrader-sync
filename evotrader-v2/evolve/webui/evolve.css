@@ -10,8 +10,10 @@
   --text-faint: #55657a;
   --brand: #5eead4;
   --brand-soft: rgba(94, 234, 212, 0.12);
-  --up: #2ee6b6;      /* 涨 = 绿（跟随原版看盘配色） */
+  --up: #2ee6b6;      /* 涨 = 绿（行情/告警语义，保持原版看盘配色） */
   --down: #ff5c7a;    /* 跌 = 红 */
+  --profit: #ff5c7a;  /* 盈 = 红（国内习惯：红赚绿亏） */
+  --loss: #2ee6b6;    /* 亏 = 绿 */
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.12);
   --err-soft: rgba(255, 92, 122, 0.13);
@@ -384,11 +386,15 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--brand); 
   background: var(--surface); border: 1px solid var(--line);
   border-radius: 8px; padding: 8px 10px; min-width: 0;
 }
-.cstat span { display: block; color: var(--text-dim); font-size: 11.5px; }
+.cstat > span { display: block; color: var(--text-dim); font-size: 11.5px; }
 .cstat b {
   display: block; font-size: 14px; font-variant-numeric: tabular-nums;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* 已实现 / 未实现：两段数值各自按正负上色，禁止被标签样式覆盖或竖排换行 */
+.cstat b .pos, .pos { color: var(--profit); }
+.cstat b .neg, .neg { color: var(--loss); }
+.cstat b .cstat-sep { display: inline; color: var(--text-dim); font-weight: 400; margin: 0 1px; }
 .console-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 16px;
@@ -518,8 +524,9 @@ th { color: var(--text-dim); font-weight: 600; background: var(--surface); }
 tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover td { background: var(--surface); }
 .empty { color: var(--text-dim); text-align: center; padding: 22px; }
-.pos { color: var(--up); }
-.neg { color: var(--down); }
+/* 全局盈亏配色：正数/盈利=红，负数/亏损=绿（覆盖总盈亏、已实现/未实现、最近成交、训练/样本外收益等） */
+.pos { color: var(--profit); }
+.neg { color: var(--loss); }
 .foot {
   text-align: center; color: var(--text-dim); font-size: 12px;
   padding: 16px 0 30px;
