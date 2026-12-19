@@ -384,6 +384,26 @@ async def watch_market_close():
                             status_code=503, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/api/watch/live-toggle")
+async def watch_live_toggle(request: Request):
+    """看盘页 8787 策略总开关：须经前端 confirm 二次确认后调用。
+
+    仅转发 enable_strategy / disable_strategy 到 8787 /api/command，
+    绝不修改 dry_run / 风控阈值 / state.json。异步队列指令，受理后下个 tick 执行。
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    result = await run_in_threadpool(_watch_monitor.live_toggle, enabled)
+    if not isinstance(result, dict):
+        result = {"ok": False, "error": "响应格式异常"}
+    # 回传实际下发的指令，便于前端/审计确认只碰了策略开关
+    result["cmd"] = "enable_strategy" if enabled else "disable_strategy"
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

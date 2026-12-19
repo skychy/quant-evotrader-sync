@@ -1036,6 +1036,34 @@
     const tokShort = tok >= 1000 ? (tok / 1000).toFixed(1) + "k" : String(tok);
     costEl.textContent = `$${cost.toFixed(4)} | ${calls}次 | ${tokShort}tok`;
     costEl.title = `AI 累计成本 · 提示 ${Number(u.prompt_tokens || 0)} / 补全 ${Number(u.completion_tokens || 0)} token · 仅真实调用计费`;
+    renderLiveToggle(m);
+  }
+
+  // 8787 实盘策略总开关：三态展示，文案/可点性完全由 live_status 驱动。
+  let liveStatus = null;
+  function renderLiveToggle(m) {
+    const btn = $("liveToggleBtn");
+    if (!btn) return;
+    const ls = (m && m.live_status) || null;
+    liveStatus = ls;
+    btn.classList.remove("is-on", "is-off", "is-offline");
+    if (!ls || !ls.online) {
+      btn.textContent = "8787离线";
+      btn.title = "8787 实盘服务未连接，开关不可用" + ((ls && ls.error) ? "：" + ls.error : "");
+      btn.classList.add("is-offline");
+      btn.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    if (ls.strategy_enabled) {
+      btn.textContent = "实盘策略运行中";
+      btn.classList.add("is-on");
+      btn.title = `8787 策略总开关已开启 · dry_run=${ls.dry_run} · 持仓 ${ls.positions_count} · 熔断 ${ls.breaker_tripped}`;
+    } else {
+      btn.textContent = "实盘策略已停";
+      btn.classList.add("is-off");
+      btn.title = `8787 策略总开关已关闭 · dry_run=${ls.dry_run}${ls.dry_run ? "（DRY_RUN，不会真实下单）" : ""}`;
+    }
   }
 
   // 四级持仓状态 → 中文标签 + 着色 class
@@ -1131,7 +1159,7 @@
       return `<div class="monitor-row"><span>${p.ts ? hm(p.ts) : "--:--"} · ${esc(p.gene || "—")}</span>
         <span>${esc(acts)} · ${fx(p.return_pct)}%</span></div>`;
     }).join("") : `<div class="empty">paper_ledger 暂无记录</div>`;
-    h += `</div><div class="monitor-note">展示只读；市价平仓按钮经二次确认后仅作用于 8788 模拟盘（reduceOnly），绝不触碰 8787 实盘，不直接改 state.json；不调用大模型，零 Token 开销。</div>`;
+    h += `</div><div class="monitor-note">展示只读；市价平仓经二次确认后仅作用于 8788 模拟盘（reduceOnly）；8787 实盘仅 GET /api/state 只读展示，顶栏「实盘开关」经二次确认后仅切 enable_strategy/disable_strategy，绝不修改 dry_run 或 state.json；不调用大模型，零 Token 开销。</div>`;
     body.innerHTML = h;
   }
 
@@ -1632,6 +1660,37 @@
       }
     } catch (e) {
       toast(`市价全平请求失败：${e.message || e}`);
+    }
+  };
+  $("liveToggleBtn").onclick = async () => {
+    const ls = liveStatus;
+    if (!ls || !ls.online) { toast("8787 未连接，无法切换"); return; }
+    const turningOn = !ls.strategy_enabled;
+    const dry = ls.dry_run === true;
+    // 二次确认文案随 dry_run 动态变化；绝不修改 dry_run，仅切策略总开关。
+    let msg;
+    if (turningOn) {
+      msg = dry
+        ? "确认开启 8787 策略总开关？当前 dry_run=true，不会真实下单。"
+        : "确认开启 WEEX 实盘（8787）AI 自动交易？将使用真实资金下单。";
+    } else {
+      msg = "确认暂停 8787 策略总开关？";
+    }
+    if (!confirm(msg)) return;
+    try {
+      const res = await fetch("/api/watch/live-toggle", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: turningOn }), cache: "no-store",
+      });
+      const d = await res.json();
+      if (d.ok) {
+        toast(`8787 策略总开关${turningOn ? "开启" : "暂停"}已受理（下个 tick 生效）`);
+      } else {
+        toast(`8787 开关失败：${d.error || "未知错误"}`);
+      }
+      loadMonitor();
+    } catch (e) {
+      toast(`8787 开关请求失败：${e.message || e}`);
     }
   };
   $("aiPill").onclick = async () => {
