@@ -386,7 +386,15 @@ class Broker:
             return
         if p not in _ORDER_PATHS:
             return
-        reduce_only = bool(body.get("reduceOnly"))
+        # 撤条件单（DELETE /capi/v3/algoOrder，即撤止损/保护单）与减仓一样是
+        # 降低风险操作，必须与 reduceOnly 平仓单同等豁免熔断。否则日回撤熔断后
+        # 连保护单都撤不掉，HardRiskRejected 冒泡还会中断整轮 tick、连带跳过
+        # 后面的止盈检测，形成「熔断了却既平不掉也不止盈」的死局。
+        is_cancel_algo = (
+            str(method or "").upper() == "DELETE"
+            and p == "/capi/v3/algoOrder"
+        )
+        reduce_only = bool(body.get("reduceOnly")) or is_cancel_algo
         try:
             qty = abs(float(body.get("quantity") or 0))
         except (TypeError, ValueError):

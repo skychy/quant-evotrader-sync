@@ -5650,7 +5650,14 @@ class Engine:
         self._update_breaker(equity, env_at_fetch)
         self._sample_equity(equity, env_at_fetch)
         self._reconcile_positions(positions)
-        self._ensure_protective_stops(positions)
+        # 保护单撤挂异常不得中断整轮 tick —— 否则会连带跳过后面的止盈检测，
+        # 形成「浮盈达标却不止盈」。熔断期间撤单已由 broker 侧豁免，这里再补
+        # 一层兜底：任何保护单异常只记日志并告警，不阻断后续持仓管理。
+        try:
+            self._ensure_protective_stops(positions)
+        except Exception as _ps_exc:  # noqa: BLE001 - 保护单异常绝不影响止盈
+            log.exception("保护单核对异常（已跳过，不影响止盈检测）")
+            self.alert("warn", f"保护单核对异常（已跳过，不影响止盈检测）：{_ps_exc}")
         self._sweep_orphan_algos(positions)
         self._drain_commands(positions)
 
