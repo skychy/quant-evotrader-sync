@@ -31,6 +31,8 @@ WATCH_CFG_FILE = ROOT / "web" / ".model_cfg.json"
 # 本机 llama.cpp 统一网关（OpenAI 兼容），模型 Qwen3:14B。
 DEFAULT_LLM_BASE_URL = C.DEFAULT_LLM_BASE_URL
 DEFAULT_LLM_MODEL = C.DEFAULT_LLM_MODEL
+# 只用本地主模型：与 config_sync 保持一致，关闭在线兜底持久化/内存应用。
+EVOLVE_ONLINE_FALLBACK_ENABLED = False
 
 
 def resolve_main_config() -> Path:
@@ -108,7 +110,8 @@ def apply_to_cfg(cfg: C.EvolveCfg, w: dict) -> bool:
         llm.model = w["model"]
         changed = True
 
-    want_fb = bool(w.get("fallback_base") and w.get("fallback_model"))
+    want_fb = bool(EVOLVE_ONLINE_FALLBACK_ENABLED
+                   and w.get("fallback_base") and w.get("fallback_model"))
     if want_fb:
         if llm.fallback is None:
             llm.fallback = C.LLMProviderCfg(name="fallback", enabled=True)
@@ -157,7 +160,8 @@ def persist(workdir: str | Path, w: dict) -> dict:
         llm["base_url"] = w["base"]
     if w.get("model"):
         llm["model"] = w["model"]
-    want_fb = bool(w.get("fallback_base") and w.get("fallback_model"))
+    want_fb = bool(EVOLVE_ONLINE_FALLBACK_ENABLED
+                   and w.get("fallback_base") and w.get("fallback_model"))
     if want_fb:
         fb["base_url"] = w["fallback_base"]
         fb["model"] = w["fallback_model"]

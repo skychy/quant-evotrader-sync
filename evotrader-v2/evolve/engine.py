@@ -196,6 +196,13 @@ class EvolutionEngine:
                 log.info("检测到个人中心大模型配置变更，重建 LLM 客户端")
 
         if self._llm_client is None and self.cfg.llm.enabled:
+            # 只用本地主模型：上游（个人中心在线配置）可能把主链路 base_url
+            # 覆盖成在线端点（如 api.deepseek.com，余额不足 402 污染熔断）。
+            # 这里强制把主链路锁定为本地 .11 / Qwen3:14B，并禁用在线兜底。
+            self.cfg.llm.base_url = C.DEFAULT_LLM_BASE_URL
+            self.cfg.llm.model = C.DEFAULT_LLM_MODEL
+            if self.cfg.llm.fallback is not None:
+                self.cfg.llm.fallback.enabled = False
             providers: list[tuple[str, LLMClient]] = []
             primary = self.cfg.llm.primary_provider()
             if primary.base_url and primary.model:

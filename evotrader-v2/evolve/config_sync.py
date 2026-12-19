@@ -39,6 +39,10 @@ log = logging.getLogger("tradeagent.evolve.config_sync")
 # 本机 llama.cpp 统一网关（主 LLM，OpenAI 兼容）
 LOCAL_BASE_URL = C.DEFAULT_LLM_BASE_URL       # http://192.168.1.11:8080/v1
 LOCAL_MODEL = C.DEFAULT_LLM_MODEL             # Qwen3:14B
+# 只用本地主模型：关闭在线兜底广播。个人中心仍可配置在线大模型供 8787/8788
+# 看盘端使用（待官方 Key 到位后统一切换），但 8777 进化引擎不消费该兜底，
+# 避免在线端点 401/402 污染熔断导致 rule_fallback（每代 0 分）。
+EVOLVE_ONLINE_FALLBACK_ENABLED = False
 
 CONSOLE_SIM = "http://127.0.0.1:8788"
 LIVE_YAML = Path("/etc/trade-agent/config-live.yaml")
@@ -223,7 +227,8 @@ def sync_evolve_llm(p: dict, *, main_config: str | Path | None = None) -> dict:
         if not str(llm.get("model") or "").strip():
             llm["model"] = LOCAL_MODEL
         # 在线兜底大模型：个人中心同步过来的 URL / 模型名 / Key 环境名
-        online_ok = bool(p.get("base_url") and p.get("model"))
+        online_ok = bool(EVOLVE_ONLINE_FALLBACK_ENABLED
+                         and p.get("base_url") and p.get("model"))
         if online_ok:
             fb["base_url"] = str(p["base_url"])
             fb["model"] = str(p["model"])

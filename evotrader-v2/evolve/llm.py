@@ -30,7 +30,7 @@ log = logging.getLogger("tradeagent.evolve.llm")
 # 旧的 8s/30s 会把健康的主 API 误判为超时并连锁触发 30 分钟熔断，最终长期
 # rule_fallback（进化每代 0 分）。90s 给本地模型充足推理时间、减少偶发
 # ReadTimeout 误熔断；主 API 仍失败时由 LLMRouter 自动切到在线兜底。
-HARD_TIMEOUT_SEC = 90.0
+HARD_TIMEOUT_SEC = 60.0
 AUTH_DISABLED_SEC = 1800.0      # 401/403/连续失败熔断冷却（30 分钟）
 FAIL_THRESHOLD = 2
 
@@ -145,8 +145,9 @@ class LLMClient:
 
         from . import token_guard as TG
         system = TG.build_system(system)
-        mt = min(int(max_tokens) or 1200, TG.REASONING_MAX_TOKENS
-                 if tier == "reasoning" else TG.FAST_MAX_TOKENS)
+        # 本地 reasoning 上限调大到 2048：关闭思考后正文需要足够空间写完 2 个基因 JSON。
+        cap = 2048 if tier == "reasoning" else TG.FAST_MAX_TOKENS
+        mt = min(int(max_tokens) or 1200, cap)
         payload = {
             "model": self.resolve_model(tier),
             "messages": [
@@ -156,6 +157,9 @@ class LLMClient:
             "temperature": temperature,
             "max_tokens": mt,
             "stream": False,
+            # Herdsman/llama.cpp 的 Qwen3：关闭思考，避免 reasoning 占满 token
+            # 导致 content 为空（实测 enable_thinking=false 时 content 立即返回）。
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         url = self.base_url + "/chat/completions"
@@ -299,6 +303,7 @@ class LLMRouter:
             except Exception as exc:  # noqa: BLE001
                 res = {"ok": False, "error": str(exc)[:300]}
             res["name"] = name
+            res["base_url"] = getattr(client, "base_url", "")
             res.setdefault("ok", False)
             res.setdefault("latency_ms", int((time.time() - t) * 1000))
             items.append(res)
