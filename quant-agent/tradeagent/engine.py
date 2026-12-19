@@ -6938,4 +6938,6 @@ class Engine:
             "ai_usage": ai_mod.usage_stats(),
             # 四级状态机全局开关（前端据此决定是否展示状态徽章）
             "position_state_enabled": bool(getattr(self.cfg.risk, "position_state_enabled", False)),
+            # TP1 净保本开关（前端据此决定是否展示保护单核对标识）
+            "tp1_net_breakeven_enabled": bool(getattr(self.cfg.risk, "tp1_net_breakeven_enabled", False)),
         }
