@@ -318,6 +318,15 @@ class Engine:
         #                    避免 3 秒一 tick 把同一个暂缓刷成告警风暴。
         self._fee_bps_cache: dict[str, tuple[float, float]] = {}
         self._net_gate_warn: dict[str, float] = {}
+        # 每根收盘 K 线自动 AI 复核：后台守护线程 + 去重集合。
+        # LLM 调用可能慢，绝不能阻塞 tick；同一根 K 线只提交一次。
+        self._bar_review_threads: list[threading.Thread] = []
+        self._bar_review_lock = threading.Lock()
+        self._bar_review_inflight: set[str] = set()
+        # 四级持仓状态机：{sym_key → 上次评估的收盘 bar ts}，每根 K 线只评一次；
+        # {sym_key → 上次状态播报时刻} 用于 QQ 精简通知冷却。
+        self._pos_state_bar: dict[str, int] = {}
+        self._pos_state_notify_at: dict[str, float] = {}
 
         # 策略库卡片实时信号快照：{strategy_name → {side, reason, at, symbol, timeframe}}
         self._signal_snapshots: dict[str, dict] = {}
@@ -406,6 +415,9 @@ class Engine:
             self.cfg.ai = merged
             log.info("应用已保存的 AI 配置：enabled=%s provider=%s",
                      merged.enabled, merged.provider)
+        # 累计成本基线：与 AI 配置同放 state["ai"]，但独立子键 usage，
+        # 避免把统计字段当成配置字段合并进 AIConfig（未知键会被忽略，但会脏）。
+        ai_mod.set_usage_baseline((self.state.get("ai") or {}).get("usage"))
 
         # QQ 官方机器人同理：AppSecret 只在 .env，其余选择落 state.json。
         saved_qq = self.state.get("qq") or {}
@@ -1210,6 +1222,10 @@ class Engine:
             "reasoning_model": getattr(cfg, "reasoning_model", ""),
             "local_base_url": getattr(cfg, "local_base_url", ""),
             "local_model": getattr(cfg, "local_model", ""),
+            "price_prompt_per_mtok": getattr(cfg, "price_prompt_per_mtok", 0.27),
+            "price_completion_per_mtok": getattr(cfg, "price_completion_per_mtok", 1.10),
+            # 累计成本快照（真实调用才计费；重启从 state 恢复）
+            "usage": ai_mod.usage_stats(),
             "providers": [
                 {
                     "id": pid,
@@ -1288,6 +1304,14 @@ class Engine:
             new.local_base_url = str(payload.get("local_base_url") or "").strip()
         if "local_model" in payload:
             new.local_model = str(payload.get("local_model") or "").strip()
+        # 成本估算单价（每百万 token，USD）。只影响展示，不影响交易。
+        for _pf, _pfield in (("price_prompt_per_mtok", "price_prompt_per_mtok"),
+                             ("price_completion_per_mtok", "price_completion_per_mtok")):
+            if _pf in payload:
+                try:
+                    setattr(new, _pfield, max(0.0, float(payload.get(_pf))))
+                except (TypeError, ValueError):
+                    raise ValueError(f"{_pf} 必须是非负数字") from None
 
         res = new.resolved()
         if new.enabled and not res["base_url"]:
@@ -1329,6 +1353,9 @@ class Engine:
             except Exception:  # noqa: BLE001
                 pass
         with self._state_lock:
+            # 保留 usage 累计子键（整体覆盖会把它冲掉，导致金额归零）
+            _prev_ai = self.state.get("ai") or {}
+            _usage = _prev_ai.get("usage") if isinstance(_prev_ai, dict) else None
             self.state["ai"] = {
                 "enabled": new.enabled,
                 "provider": new.provider,
@@ -1342,7 +1369,11 @@ class Engine:
                 "local_base_url": new.local_base_url,
                 "local_model": new.local_model,
                 "api_key_env": new.api_key_env,
+                "price_prompt_per_mtok": new.price_prompt_per_mtok,
+                "price_completion_per_mtok": new.price_completion_per_mtok,
             }
+            if _usage is not None:
+                self.state["ai"]["usage"] = _usage
             self._save_state()
 
         if new.enabled and not ai_mod.api_key(new):
@@ -2180,11 +2211,207 @@ class Engine:
         snap = self.state.get("scoring")
         return snap if isinstance(snap, dict) else {}
 
+    # ============================================================ 四级持仓状态机（收盘 K 线）
+    def _check_position_states(self, positions: list) -> None:
+        """每根收盘 K 线对持仓评估一次四级状态（默认关闭，需显式开启）。
+
+        与 hardrisk/ladder 解耦：这里只做"逻辑有效性"判定与渐进处置，
+        硬风控（回撤/杠杆/日亏）仍由 broker.guard 独立负责。
+        动作：hold 维持 / tag 仅标记 / tighten 收紧止损到结构极值 /
+              close reduceOnly 平仓并撤保护单。
+        """
+        risk = self.cfg.risk
+        if not getattr(risk, "position_state_enabled", False):
+            return
+        try:
+            from . import position_state as ps  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001 - 模块缺失不影响交易
+            log.warning("四级状态机模块不可用：%s", exc)
+            return
+        store = self._open_positions_rec()
+        for pos in positions:
+            try:
+                side = str(getattr(pos, "position_side", "") or "").lower()
+                symbol = str(getattr(pos, "symbol", "") or "")
+                entry = float(pos.entry or 0)
+                mark = float(pos.mark or pos.entry)
+                if side not in ("long", "short") or entry <= 0 or not symbol:
+                    continue
+                key = sym_key(symbol)
+                # 定位 slot + 周期
+                slot = None
+                for s in self.slots:
+                    if sym_key(s.symbol) == key:
+                        slot = s
+                        break
+                tf = str(slot.cfg.timeframe or self.cfg.runtime.bar_timeframe) if slot else self.cfg.runtime.bar_timeframe
+                step = tf_seconds(tf)
+                bar_ts = int(time.time()) // step * step
+                # 同一根 K 线只评估一次（仅最后一根已收盘时用 bar_ts 去重）
+                if self._pos_state_bar.get(key) == bar_ts:
+                    continue
+                # 取 K 线：多取 2 根确保最后一根已收盘（ohlcv 末根可能未收盘）
+                bars = self._call_with_backoff(
+                    self.broker.ohlcv, symbol, tf,
+                    max(int(getattr(risk, "position_state_ma_n", 10) or 10),
+                        int(getattr(risk, "position_state_lookback", 8) or 8)) + 4,
+                ) or []
+                bars = [list(b) for b in bars if len(b) >= 5]
+                if not bars:
+                    continue
+                rec = None
+                slot_id = ""
+                for sid, r in store.items():
+                    if sym_key(str(r.get("symbol") or "")) == key:
+                        rec, slot_id = r, sid
+                        break
+                st = ps.evaluate(
+                    bars=bars, side=side, entry=entry, mark=mark, rec=rec,
+                    lookback=int(getattr(risk, "position_state_lookback", 8) or 8),
+                    ma_n=int(getattr(risk, "position_state_ma_n", 10) or 10),
+                    warn_score=float(getattr(risk, "position_state_warn_score", 0.35)),
+                    weaken_score=float(getattr(risk, "position_state_weaken_score", 0.60)),
+                    invalid_score=float(getattr(risk, "position_state_invalid_score", 0.85)),
+                )
+                self._pos_state_bar[key] = bar_ts
+                # 状态落账本（仅状态标签，不动 qty/stop）
+                if rec is not None:
+                    with self._state_lock:
+                        rec["position_state"] = st.as_dict()
+                        rec["position_state_at"] = time.time()
+                        self._save_state()
+                tag = slot_id or key
+                if st.level == ps.VALID:
+                    continue
+                # 精简通知：warning 仅标记；weakening/invalid/升级才播报，且冷却
+                now = time.time()
+                last_notify = float(self._pos_state_notify_at.get(key, 0) or 0)
+                should_notify = st.level in (ps.WEAKENING, ps.INVALID) and now - last_notify >= 900
+                if should_notify:
+                    self._pos_state_notify_at[key] = now
+                self.alert(
+                    "warn" if st.level in (ps.WEAKENING, ps.INVALID) else "info",
+                    f"[{tag}] {symbol} {side.upper()} 四级状态={st.level}（分{st.score:.2f}）：{st.reason}",
+                )
+                if st.action == "tighten" and st.structure_extreme > 0:
+                    # 收紧止损到结构极值附近：只上移（多）/下移（空）保护方向，
+                    # 用 _replace_protective_stop 复用撤旧+补挂+失败自愈逻辑。
+                    qty = abs(float(getattr(pos, "qty", 0) or 0))
+                    self._replace_protective_stop(symbol, side, qty, st.structure_extreme, tag)
+                elif st.action == "close":
+                    self._close_on_invalid(symbol, side, tag, st.reason)
+                if should_notify:
+                    self._notify_position_state(tag, symbol, side, st)
+            except Exception as exc:  # noqa: BLE001 - 单个持仓状态异常不影响其余持仓
+                log.warning("四级状态机评估异常（已跳过）：%s", exc)
+
+    def _close_on_invalid(self, symbol: str, side: str, tag: str, reason: str) -> None:
+        """logic invalid：reduceOnly 平仓并撤销关联保护单（失败只告警，不中断）。"""
+        try:
+            self.broker.close_position(symbol)
+            self._schedule_orphan_sweep(symbol)
+            self.alert("info", f"[{tag}] {symbol} {side.upper()} 四级状态 invalid：已 reduceOnly 平仓（{reason}）")
+        except Exception as exc:  # noqa: BLE001
+            self.alert("warn", f"[{tag}] {symbol} invalid 平仓失败：{exc}，请人工核对")
+        try:
+            self._cancel_stop_orders(symbol, side)
+        except Exception as exc:  # noqa: BLE001
+            self.alert("warn", f"[{tag}] {symbol} invalid 平仓后撤保护单失败：{exc}")
+
+    def _notify_position_state(self, tag: str, symbol: str, side: str, st) -> None:
+        """四级状态触发 weakening/invalid 时发一条精简 QQ 汇总卡片（避免刷屏）。"""
+        try:
+            from . import qq_cards  # noqa: PLC0415 - 局部导入，避免影响主导入链
+            env = "模拟盘" if self._env_kind() == "sim" else "实盘"
+            title = f"{'风控收紧' if st.level != 'invalid' else '逻辑失效平仓'} · {tag}"
+            desc = (
+                f"标的：{symbol} {side.upper()}\n"
+                f"状态：{st.level}（失效分 {st.score:.2f}）\n"
+                f"结构极值：{st.structure_extreme:.4g}　关键位：{st.key_level:.4g}\n"
+                f"原因：{st.reason}\n环境：{env}"
+            )
+            card = qq_cards.card_alert(title=title, desc=desc, env=self._env_kind())
+            self.alert("warn", f"[{tag}] 四级状态通知：{st.level}", card=card)
+        except Exception as exc:  # noqa: BLE001 - QQ 通知失败不影响交易
+            log.warning("四级状态 QQ 通知失败：%s", exc)
+
+    # ============================================================ 每根收盘 K 线 AI 复核
+    def _maybe_barclose_ai_review(self) -> None:
+        """每根 K 线收盘时自动触发一次 AI 复核（ Zero-LLM-on-Read 的定时补充）。
+
+        与读时打分接口完全兼容：读时仍走 api.py 的异步复核；这里只在
+        ai.bar_review_enabled=True 时，按各槽位周期判断"新收盘 K 线"，
+        取最近一次打分快照的 scores 交给 ai.review。去重依据：
+          1) K 线收盘时间戳（同一根只处理一次，重启不重复 —— 存 state）；
+          2) ai.review 内部同分 30 分钟缓存（同分不重复烧 Token）。
+        LLM 调用放后台守护线程，最多 2 并发，失败只记日志绝不影响交易。
+        """
+        cfg = ai_mod._cfg_from(getattr(self.cfg, "ai", None))
+        if not cfg.enabled or not getattr(cfg, "bar_review_enabled", False):
+            return
+        with self._state_lock:
+            scoring = self.state.get("scoring") or {}
+            scores = list(scoring.get("scores") or [])
+            ai_state = self.state.setdefault("ai", {})
+            bar_meta = ai_state.setdefault("bar_review", {})
+            last_ts = int(bar_meta.get("last_bar_ts") or 0)
+        if not scores:
+            return
+        # 以槽位周期集合为准判断"有没有新收盘的 K 线"
+        tfs = {str(s.cfg.timeframe or self.cfg.runtime.bar_timeframe) for s in self.slots if s.enabled}
+        if not tfs:
+            return
+        now = time.time()
+        # 取所有启用周期里最近一个已收盘边界；只要它比上次记录的新就触发
+        newest_closed = max((int(now) // tf_seconds(tf) * tf_seconds(tf)) for tf in tfs)
+        if newest_closed <= last_ts:
+            return
+        # 清理已结束线程
+        with self._bar_review_lock:
+            self._bar_review_threads[:] = [t for t in self._bar_review_threads if t.is_alive()]
+            if len(self._bar_review_threads) >= 2:
+                return
+            key = str(newest_closed)
+            if key in self._bar_review_inflight:
+                return
+            self._bar_review_inflight.add(key)
+            bar_meta_local = newest_closed
+
+        def _run() -> None:
+            try:
+                review = self.review_scores_ai(scores, scoring.get("regimes"))
+                with self._state_lock:
+                    st = self.state.setdefault("ai", {})
+                    br = st.setdefault("bar_review", {})
+                    br["last_bar_ts"] = int(bar_meta_local)
+                    br["last_at"] = time.time()
+                    br["trigger_tf"] = sorted(tfs)[0] if tfs else ""
+                    br["ok"] = bool(review.get("ok"))
+                    # 累计成本快照落盘（真实调用才增长，缓存命中不变）
+                    st["usage"] = ai_mod.usage_stats()
+                    # 同步回打分快照的 ai_review，页面无需改动即可读到
+                    sc = self.state.setdefault("scoring", {})
+                    sc["ai_review"] = review
+                    self._save_state()
+            except Exception:  # noqa: BLE001 - AI 复核失败绝不影响交易
+                log.exception("收盘 K 线 AI 复核异常（已降级）")
+            finally:
+                with self._bar_review_lock:
+                    self._bar_review_inflight.discard(key)
+
+        t = threading.Thread(target=_run, name="barclose-ai-review", daemon=True)
+        with self._bar_review_lock:
+            self._bar_review_threads.append(t)
+        t.start()
+
     def set_ai_review_async(self, review: dict) -> None:
         """后台 AI 复核完成后回写快照的 ai_review（不阻塞主循环）。"""
         with self._state_lock:
             scoring = self.state.setdefault("scoring", {})
             scoring["ai_review"] = review
+            # 读时打分路径的真实调用成本同步落盘
+            ai_state = self.state.setdefault("ai", {})
+            ai_state["usage"] = ai_mod.usage_stats()
             self._save_state()
 
     def _score_index(self, snap: dict, slot: Slot | None) -> dict[str, dict]:
@@ -3237,16 +3464,93 @@ class Engine:
                         f"（累计 {close*100:.0f}%），剩余 {new_qty:.6f} 继续持有（{env_txt}）"
                     ),
                 )
-                if stop_px > 0:
-                    self._replace_protective_stop(
-                        str(pos.symbol), side, new_qty, stop_px, slot_id
+                # TP1 成交后"含手续费净保本 + 保护单核对 + 精简通知"
+                # 仅第一档部分止盈（target_idx==0 且还有剩余仓位）触发，需配置开关。
+                tp1_done = False
+                if (target_idx == 0 and new_qty > 0
+                        and getattr(self.cfg.risk, "tp1_net_breakeven_enabled", False)):
+                    tp1_done = self._apply_tp1_net_breakeven(
+                        slot_id, rec, str(pos.symbol), side, entry, new_qty, stop_px
                     )
-                else:
-                    self.alert(
-                        "warn",
-                        f"[{slot_id}] 止盈减仓后账本没有可用止损价，"
-                        f"下一轮保护单核对将按规则补挂",
-                    )
+                if not tp1_done:
+                    if stop_px > 0:
+                        self._replace_protective_stop(
+                            str(pos.symbol), side, new_qty, stop_px, slot_id
+                        )
+                    else:
+                        self.alert(
+                            "warn",
+                            f"[{slot_id}] 止盈减仓后账本没有可用止损价，"
+                            f"下一轮保护单核对将按规则补挂",
+                        )
+
+    def _apply_tp1_net_breakeven(
+        self, slot_id: str, rec: dict, symbol: str, side: str,
+        entry: float, new_qty: float, fallback_stop: float,
+    ) -> bool:
+        """TP1 后：净保本价改单 → all_algos 核对 → 记账 → 发精简通知。
+
+        返回是否已按净保本处理（True 时调用方不再用旧 stop 重挂）。
+        任何失败都降级回退到原 stop_px 重挂，不阻断止盈主流程。
+        """
+        be_px, fee = self._tp1_net_breakeven_price(symbol, side, entry)
+        if be_px <= 0:
+            return False
+        # 多单净保本价不应低于原止损（否则是放松保护）；空单不应高于原止损
+        if fallback_stop > 0:
+            if side == "long" and be_px < fallback_stop:
+                be_px = fallback_stop
+            if side == "short" and be_px > fallback_stop:
+                be_px = fallback_stop
+        try:
+            self._replace_protective_stop(symbol, side, new_qty, be_px, slot_id)
+        except Exception as exc:  # noqa: BLE001
+            self.alert("warn", f"[{slot_id}] TP1 净保本改单失败：{exc}")
+            return False
+        # 核对保护单是否真的生效
+        verify = self._verify_protective_stop(symbol, side, be_px)
+        verified = bool(verify.get("verified"))
+        # 预计整单净盈亏：按剩余仓位在净保本价的净利估算 ≈ 0（保本定义），
+        # 这里给出 TP1 已落袋部分 + 剩余理论净值，供前端/QQ 展示。
+        net_est = self._net_exit_estimate(symbol, entry, be_px, new_qty, side)
+        with self._state_lock:
+            rec["tp1_net_breakeven"] = {
+                "at": time.time(),
+                "entry": round(float(entry), 8),
+                "be_price": round(float(be_px), 8),
+                "fee_rate": round(float(fee), 6),
+                "remaining_qty": round(float(new_qty), 8),
+                "weex_sl_verified": verified,
+                "expected_net_usdt": round(float(net_est.get("net") or 0), 6),
+                "dry_run": bool(self.cfg.runtime.dry_run),
+            }
+            self._save_state()
+        self._notify_tp1_net_breakeven(
+            slot_id, symbol, side, be_px, fee, verified, net_est.get("net") or 0
+        )
+        return True
+
+    def _notify_tp1_net_breakeven(
+        self, slot_id: str, symbol: str, side: str, be_px: float,
+        fee: float, verified: bool, expected_net: float,
+    ) -> None:
+        """TP1 完成且保护单核对后发一条精简 QQ 卡片（避免刷屏）。"""
+        try:
+            from . import qq_cards  # noqa: PLC0415
+            env = self._env_kind()
+            vip = "已核对生效" if verified else ("DRY-RUN" if self.cfg.runtime.dry_run else "未核对到，请人工确认")
+            desc = (
+                f"标的：{symbol} {side.upper()}\n"
+                f"TP1 已减仓，剩余仓位止损移至净保本 {be_px:.4g}\n"
+                f"费率(单边)：{fee*100:.3f}%　保护单：{vip}\n"
+                f"剩余理论净盈亏：{expected_net:+.2f} USDT"
+            )
+            card = qq_cards.card_alert(
+                title=f"TP1 净保本 · {slot_id}", desc=desc, env=env
+            )
+            self.alert("info", f"[{slot_id}] TP1 净保本：止损 {be_px:.4g}，保护单{vip}", card=card)
+        except Exception as exc:  # noqa: BLE001 - QQ 通知失败不影响止盈
+            log.warning("TP1 净保本 QQ 通知失败：%s", exc)
 
     def _record_tp_slice(
         self,
@@ -3515,6 +3819,65 @@ class Engine:
             atr = (atr * (period - 1) + tr) / period
         self._atr_cache[key] = (now, atr)
         return atr
+
+    def _tp1_net_breakeven_price(self, symbol: str, side: str, entry: float) -> tuple[float, float]:
+        """TP1 后含手续费的净保本止损价 + 本次使用的单边费率（比例）。
+
+        多单：entry*(1+fee_open)/(1-fee_close)；空单：entry*(1-fee_open)/(1+fee_close)。
+        费率取该标的实际 taker（_effective_fee_bps，需 fee_aware_exit_enabled 才会
+        查实时接口，否则回退配置估算值）。开平同费率时用同一 bps。
+        结果按 WEEX tickSize 向上(多)/向下(空)取整 —— 宁可保本价略偏保护侧。
+        """
+        entry = float(entry or 0)
+        if entry <= 0:
+            return 0.0, 0.0
+        fee = max(0.0, float(self._effective_fee_bps(symbol))) / 10000.0
+        if fee >= 1.0:  # 费率异常（>100%）绝不参与计算
+            fee = 0.0
+        if side == "long":
+            raw = entry * (1 + fee) / (1 - fee)
+        else:
+            raw = entry * (1 - fee) / (1 + fee)
+        try:
+            px = self.broker.round_price_tick(symbol, raw, up=(side == "long"))
+        except Exception:  # noqa: BLE001 - 取整失败回退原值，不阻断
+            px = raw
+        return float(px), fee
+
+    def _verify_protective_stop(self, symbol: str, side: str, target: float) -> dict:
+        """改单后核对活动保护单确已生效（all_algos），返回核对结果。
+
+        判定：存在同方向、触发价与 target 接近（1 个 tick 容差）的活动条件单。
+        拿不到 all_algos 或 dry_run 时标 unverified，但绝不阻断交易。
+        """
+        result = {"verified": False, "algos": 0, "target": round(float(target), 8)}
+        if self.cfg.runtime.dry_run:
+            result["dry_run"] = True
+            return result
+        try:
+            algos = self.broker.all_algos() or []
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+            return result
+        want = sym_key(symbol)
+        n = 0
+        tol = max(abs(float(target)) * 0.0005, 1e-9)
+        for a in algos:
+            if not isinstance(a, dict):
+                continue
+            if sym_key(str(a.get("symbol") or "")) != want:
+                continue
+            if not self._order_side_matches(a, side):
+                continue
+            n += 1
+            trig = a.get("triggerPrice") or a.get("stopPrice") or a.get("triggerPx")
+            try:
+                if trig and abs(float(trig) - float(target)) <= tol:
+                    result["verified"] = True
+            except (TypeError, ValueError):
+                pass
+        result["algos"] = n
+        return result
 
     def _lock_breakeven(
         self, slot_id: str, rec: dict, symbol: str, side: str,
@@ -5661,6 +6024,13 @@ class Engine:
         self._sweep_orphan_algos(positions)
         self._drain_commands(positions)
 
+        # 每根收盘 K 线自动 AI 复核（仅 ai.bar_review_enabled=True 时动作，
+        # 后台线程执行、同分缓存去重，不阻塞交易主循环）
+        try:
+            self._maybe_barclose_ai_review()
+        except Exception as exc:  # noqa: BLE001 - AI 调度异常绝不影响止盈/开仓
+            log.warning("收盘 K 线 AI 调度异常（已跳过）：%s", exc)
+
         # 利润锁定：赚够目标利润就把本金划回现货/理财。即使策略停了也照常执行，
         # 因为这是"落袋为安"，跟策略开不开仓是两件事。
         # 棘轮阶梯启用时跳过旧 profit_lock，避免同一笔盈利被重复划转。
@@ -5683,6 +6053,13 @@ class Engine:
             # 追踪止损：浮盈后让保护单跟随价格，锁住利润（对标 Freqtrade trailing_stop）。
             # sim/live 同路径，只由 _env_kind() 决定告警文案与记账标记。
             self._check_trailing_stop(positions)
+
+        # 四级持仓状态机：每根收盘 K 线评估一次（默认关闭，需显式开启）。
+        # 独立于策略开关/熔断，仅做逻辑有效性渐进处置；异常不中断 tick。
+        try:
+            self._check_position_states(positions)
+        except Exception as exc:  # noqa: BLE001 - 状态机异常绝不影响已有止盈/保护单
+            log.warning("四级持仓状态机异常（已跳过）：%s", exc)
 
         if self.degraded or not self.strategy_enabled or self._env_baseline().get("breaker_tripped"):
             return
@@ -6557,4 +6934,8 @@ class Engine:
             },
             # 信号去向审计：最近 20 条（已成交 / HTF 过滤 / 点差保护 / 冷却拦截）
             "signal_audit": self.signal_audit(20),
+            # AI 累计成本（真实调用才计费；第2批前端可直接读这个对象展示）
+            "ai_usage": ai_mod.usage_stats(),
+            # 四级状态机全局开关（前端据此决定是否展示状态徽章）
+            "position_state_enabled": bool(getattr(self.cfg.risk, "position_state_enabled", False)),
         }

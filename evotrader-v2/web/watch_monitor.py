@@ -48,6 +48,7 @@ def sim_positions_view(payload: dict | None) -> list[dict]:
     """从 8788 GET /api/state 提取真实 api-sim 持仓（只读）。"""
     payload = payload if isinstance(payload, dict) else {}
     out: list[dict] = []
+    meta = position_meta_view(payload)
     for raw in payload.get("positions") or []:
         if not isinstance(raw, dict):
             continue
@@ -62,15 +63,68 @@ def sim_positions_view(payload: dict | None) -> list[dict]:
             continue
         if not unrealized and entry and mark:
             unrealized = ((mark - entry) if side == "long" else (entry - mark)) * qty
-        out.append({
-            "symbol": str(raw.get("symbol") or ""),
+        sym = str(raw.get("symbol") or "")
+        row = {
+            "symbol": sym,
             "side": side,
             "entry": round(entry, 6),
             "qty": round(qty, 6),
             "mark": round(mark, 6),
             "unrealized": round(unrealized, 4),
             "leverage": raw.get("leverage"),
-        })
+        }
+        # 合并第1批只读展示字段（按 symbol 匹配），缺失不影响原有字段
+        row.update(meta.get(sym, {}))
+        out.append(row)
+    return out
+
+
+def ai_usage_view(payload: dict | None) -> dict:
+    """透传第1批的 AI 累计成本（8788 顶层 ai_usage），仅供展示，不写不调用。"""
+    payload = payload if isinstance(payload, dict) else {}
+    u = payload.get("ai_usage")
+    if not isinstance(u, dict):
+        u = {}
+    keys = ("calls_count", "prompt_tokens", "completion_tokens",
+            "total_tokens", "estimated_cost_usd", "last_call_at")
+    return {k: u.get(k) for k in keys}
+
+
+def position_meta_view(payload: dict | None) -> dict:
+    """从 slots[].position 提取四级状态 + TP1 净保本保护标识，按 symbol 归并。
+
+    这些是第1批新增的只读展示字段；未开启开关时字段缺失，前端按空态处理。
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    out: dict[str, dict] = {}
+    for slot in payload.get("slots") or []:
+        if not isinstance(slot, dict):
+            continue
+        rec = slot.get("position")
+        if not isinstance(rec, dict):
+            continue
+        sym = str(rec.get("symbol") or "")
+        if not sym:
+            continue
+        meta: dict[str, Any] = {}
+        ps = rec.get("position_state")
+        if isinstance(ps, dict):
+            meta["position_state"] = {
+                "level": ps.get("level"),
+                "action": ps.get("action"),
+                "score": ps.get("score"),
+                "reason": ps.get("reason"),
+            }
+        tb = rec.get("tp1_net_breakeven")
+        if isinstance(tb, dict):
+            net = tb.get("expected_net_usdt")
+            meta["tp1"] = {
+                "weex_sl_verified": bool(tb.get("weex_sl_verified", False)),
+                "be_price": tb.get("be_price"),
+                "expected_net_usdt": net,
+            }
+        if meta:
+            out[sym] = meta
     return out
 
 
@@ -114,6 +168,11 @@ def build_payload(state: dict | None, ledger: list[dict] | None,
         "sim_positions": sim_positions_view(sim),
         "paper_ledger": paper_ledger_view(ledger),
         "sim_error": str(sim_error or ""),
+        "ai_usage": ai_usage_view(sim),
+        "position_state_enabled": bool((sim or {}).get("position_state_enabled", False)),
+        # 执行概览 / 平仓方式 / 按方向统计：8788 快照目前未暴露汇总字段。
+        # 若将来讲座端补了 payload["trade_stats"]，这里原样透传；否则空 dict → 前端显示空态。
+        "trade_stats": (sim or {}).get("trade_stats") if isinstance((sim or {}).get("trade_stats"), dict) else {},
     }
 
 

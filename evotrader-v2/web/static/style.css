@@ -11,8 +11,8 @@
   --accent-2: #38bdf8;
   --accent-3: #818cf8;
   --glow: rgba(94, 234, 212, 0.28);
-  --up: #2ee6b6;
-  --down: #ff5c7a;
+  --up: #f0453a;
+  --down: #12b886;
   --ema: #f5c451;
   --res: #ff5c7a;
   --sup: #2ee6b6;
@@ -166,8 +166,8 @@ button { font: inherit; color: inherit; }
 .sym-name { font: 700 14px var(--display); letter-spacing: .08em; }
 .sym-sub { font: 500 10px var(--mono); color: var(--muted); letter-spacing: .16em; }
 .price { font: 700 28px var(--mono); letter-spacing: .02em; min-width: 150px; text-align: left; transition: color .25s, text-shadow .25s; text-shadow: 0 0 18px rgba(94,234,212,.18); }
-.price.up { color: var(--up); text-shadow: 0 0 22px rgba(46,230,182,.45); }
-.price.down { color: var(--down); text-shadow: 0 0 22px rgba(255,92,122,.45); }
+.price.up { color: var(--up); text-shadow: 0 0 22px rgba(240,69,58,.45); }
+.price.down { color: var(--down); text-shadow: 0 0 22px rgba(18,184,134,.45); }
 
 .top-right { display: flex; align-items: center; gap: 14px; }
 .ai-pill {
@@ -253,7 +253,7 @@ button { font: inherit; color: inherit; }
 .chart { position: absolute; inset: 0; }
 .overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 .heat { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
-.legend .heat-sw { width: 20px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #ff5c7a, #0e7490 50%, #5eead4); box-shadow: none; }
+.legend .heat-sw { width: 20px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #12b886, #0e7490 50%, #f0453a); box-shadow: none; }
 .legend .off { opacity: .35; text-decoration: line-through; }
 
 .summary-line {
@@ -334,7 +334,7 @@ button { font: inherit; color: inherit; }
 .empty { text-align: center; color: var(--muted); padding: 26px 0; font-size: 12.5px; }
 
 .bigR { font: 800 30px var(--mono); }
-.bar-track { position: relative; height: 8px; border-radius: 4px; margin: 12px 0 18px; background: linear-gradient(90deg, rgba(255,92,122,.5), rgba(255,255,255,.06) 40%, rgba(46,230,182,.5)); }
+.bar-track { position: relative; height: 8px; border-radius: 4px; margin: 12px 0 18px; background: linear-gradient(90deg, rgba(240,69,58,.5), rgba(255,255,255,.06) 40%, rgba(18,184,134,.5)); }
 .bar-mark { position: absolute; top: -4px; width: 2px; height: 16px; background: #fff; box-shadow: 0 0 8px #fff; }
 .bar-lbl { position: absolute; top: 12px; font: 10px var(--mono); color: var(--muted); transform: translateX(-50%); white-space: nowrap; }
 
@@ -526,5 +526,36 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .monitor-row:last-child { border-bottom: 0; }
 .monitor-row .mono { font-family: var(--mono, ui-monospace, monospace); }
 .monitor-pos-up { color: #ff6b6b; }
-.monitor-pos-down { color: #4ade80; }
+.monitor-pos-down { color: #12b886; }
 .monitor-note { font: 10.5px/1.5 var(--font); color: #6f8093; padding: 8px 12px; }
+
+/* ===== 第2批：WEEX 合约顶栏 / AI 成本 / 持仓状态徽章 / 统计面板 ===== */
+.weex-bar { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border: 1px solid rgba(120,190,235,.22); border-radius: 999px; background: rgba(10,16,25,.6);
+  font: 600 11px var(--font); color: #cfe0f2; white-space: nowrap; }
+.weex-tag { color: #ffd479; letter-spacing: .04em; }
+.weex-sym { color: #e8edf4; }
+.weex-api { display: inline-flex; align-items: center; gap: 4px; color: #7a8a9e; }
+.weex-api i { width: 6px; height: 6px; border-radius: 50%; background: #7a8a9e; }
+.weex-api.ok i { background: var(--down); box-shadow: 0 0 8px var(--down); }
+.weex-api.err i { background: var(--up); box-shadow: 0 0 8px var(--up); }
+.weex-cost { color: #9fb3c8; font-size: 10.5px; }
+.weex-close { padding: 3px 9px; border: 1px solid rgba(240,69,58,.4); border-radius: 999px;
+  background: rgba(240,69,58,.08); color: #f08a80; font: 600 10.5px var(--font); cursor: not-allowed; opacity: .7; }
+.weex-close:hover { background: rgba(240,69,58,.16); }
+/* 四级持仓状态徽章 */
+.ps-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font: 600 10.5px var(--font);
+  border: 1px solid transparent; }
+.ps-valid { color: #7ee2a8; border-color: rgba(18,184,134,.4); background: rgba(18,184,134,.08); }
+.ps-warning { color: #fbbf24; border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.08); }
+.ps-weakening { color: #fb923c; border-color: rgba(251,146,60,.45); background: rgba(251,146,60,.1); }
+.ps-invalid { color: #f0453a; border-color: rgba(240,69,58,.5); background: rgba(240,69,58,.1); }
+.sl-verified { color: #7ee2a8; font: 600 10.5px var(--font); }
+.sl-unverified { color: #fbbf24; font: 600 10.5px var(--font); }
+/* 统计面板 */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px 10px;
+  font: 11.5px/1.6 var(--font); }
+.stat-grid .stat-k { color: #7f93a8; }
+.stat-grid .stat-v { color: #dce8f5; font-family: var(--mono, ui-monospace, monospace); }
+.stat-pos { color: var(--up); } .stat-neg { color: var(--down); }
+.stat-empty { color: #6f8093; font: 10.5px var(--font); padding: 4px 0; }
