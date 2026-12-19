@@ -11,8 +11,8 @@
     entry: col("--entry"), sl: col("--sl"), tp: col("--tp"),
     order: col("--ev-order"), fill: col("--ev-fill"), exit: col("--ev-exit"), accent: col("--accent"),
   };
-  const CYCLE_COLOR = { "极速上涨": "#34f5c8", "极速下跌": "#ff5c7a", "上涨通道": "#4ade80",
-                        "下跌通道": "#f87171", "震荡区间": "#a78bfa" };
+  const CYCLE_COLOR = { "极速上涨": "#f0453a", "极速下跌": "#12b886", "上涨通道": "#ff6b5b",
+                        "下跌通道": "#34d399", "震荡区间": "#a78bfa" };
   const ACT = { hold: "不动", place_stop: "挂突破单", place_limit: "挂限价单", cancel: "撤单",
                 modify: "延伸止盈", close: "平仓", filled: "成交", auto_exit: "出场" };
   const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过" };
@@ -22,6 +22,12 @@
   const mdhm = t => { const d = new Date(t * 1000); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
   const fx = (v, d = 2) => (v === null || v === undefined || v === 0 || isNaN(v)) ? "—" : Number(v).toFixed(d);
   const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  // 国内红盈绿亏：盈利(正)→红 stat-pos(var(--up))，亏损(负)→绿 stat-neg(var(--down))
+  const pnlFmt = (v, d = 2) => {
+    const n = Number(v);
+    if (!isFinite(n) || n === 0) return `<b>—</b>`;
+    return `<b class="${n > 0 ? "stat-pos" : "stat-neg"}">${n > 0 ? "+" : ""}${n.toFixed(d)}</b>`;
+  };
 
   /* ---------------- 图表 ---------------- */
   function makeChart(el, opts = {}) {
@@ -60,7 +66,7 @@
   let lastH1Len = 0, baseTagTxt = "", highTagTxt = "";
   let lastM15Bars = [], lastH1Bars = [], lastForming = null, lastFormingH1 = null;
   const volBar = b => ({ time: b.time, value: b.vol ?? b.tick_volume ?? 0,
-                         color: b.close >= b.open ? "rgba(46,230,182,0.55)" : "rgba(255,92,122,0.55)" });
+                         color: b.close >= b.open ? "rgba(240,69,58,0.55)" : "rgba(18,184,134,0.55)" });
 
   // 副图只放当前模式那一路数据：两路混在同一张图会撑出不同的时间轴点集，柱子就和主图错位。
   function renderSubBars() {
@@ -956,18 +962,21 @@
         <span class="badge ${buy ? "b-buy" : "b-sell"}">${buy ? "多单" : "空单"}${s.tentative_fill ? " · 已成交(收盘确认)" : ""}</span></div>
         <div class="muted small">浮动盈亏</div>
         <div class="bigR" style="color:${R >= 0 ? C.up : C.down}">${R >= 0 ? "+" : ""}${R.toFixed(2)} R</div>
-        <div class="bar-track" style="background:linear-gradient(90deg, ${buy ? "rgba(255,92,122,.5), rgba(255,255,255,.06) 40%, rgba(46,230,182,.5)" : "rgba(46,230,182,.5), rgba(255,255,255,.06) 60%, rgba(255,92,122,.5)"})">
+        <div class="bar-track" style="background:linear-gradient(90deg, ${buy ? "rgba(240,69,58,.5), rgba(255,255,255,.06) 40%, rgba(18,184,134,.5)" : "rgba(18,184,134,.5), rgba(255,255,255,.06) 60%, rgba(240,69,58,.5)"})">
           <span class="bar-mark" style="left:${pos(s.price)}%"></span>
           <span class="bar-lbl" style="left:${pos(p.sl)}%;color:${C.sl}">SL</span>
           <span class="bar-lbl" style="left:${pos(p.entry)}%;color:${C.entry}">入场</span>
           <span class="bar-lbl" style="left:${pos(p.tp1)}%;color:${C.tp}">TP1</span>
           <span class="bar-lbl" style="left:${pos(p.tp2)}%;color:${C.tp}">TP2</span></div>
-        <div class="kv"><div><span>入场</span><b class="c-entry">${fx(p.entry)}</b></div>
+        <div class="kv"><div><span>方向</span><b>${buy ? "做多 / 多单" : "做空 / 空单"}</b></div>
+        <div><span>入场</span><b class="c-entry">${fx(p.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(p.sl)}</b></div>
         <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
+        <div><span>当前 R</span><b style="color:${R >= 0 ? C.up : C.down}">${R >= 0 ? "+" : ""}${R.toFixed(2)} R</b></div>
         <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
         <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div></div>
+        ${livePositionMeta(s.symbol)}
         <div class="muted small">TP1 到了平一半；剩下一半用原止损扛到 TP2。</div></div>`;
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
@@ -1005,6 +1014,83 @@
 
   /* ---------------- 只读联动监控（8777 / 8788 / paper 账本） ---------------- */
   let monitorLedger = [];
+  let monitorData = null;   // 第2批：缓存 /api/watch/monitor，供顶栏 WEEX/AI 成本与持仓卡读取
+
+  // 顶栏 WEEX 标识 + API 连接状态 + AI 累计成本（金额 | 次数 | Token）
+  function renderWeexBar(m) {
+    const symEl = $("weexSym"), apiEl = $("weexApi"), apiTxt = $("weexApiTxt"), costEl = $("aiCost");
+    if (!symEl || !apiEl || !costEl) return;
+    const pos = Array.isArray(m && m.sim_positions) ? m.sim_positions : [];
+    // 品种优先取持仓的 symbol，其次沿用顶栏品种；统一去掉 ccxt 的 :USDT 后缀只展示基础对
+    let sym = pos.length ? String(pos[0].symbol || "") : "";
+    sym = sym.replace(":USDT", "").replace("/", "");
+    symEl.textContent = sym || (S && S.symbol ? String(S.symbol).replace(":USDT", "") : "BTCUSDT");
+    const bad = !m || m.ok === false || !!(m && m.sim_error);
+    apiEl.className = "weex-api " + (bad ? "err" : "ok");
+    apiTxt.textContent = bad ? "离线" : "已连接";
+    apiEl.title = bad ? ("WEEX 只读联动不可用：" + ((m && m.sim_error) || "服务未连接")) : "WEEX 只读联动正常（8788 模拟盘）";
+    const u = (m && m.ai_usage) || {};
+    const cost = Number(u.estimated_cost_usd || 0);
+    const calls = Number(u.calls_count || 0);
+    const tok = Number(u.total_tokens || 0);
+    const tokShort = tok >= 1000 ? (tok / 1000).toFixed(1) + "k" : String(tok);
+    costEl.textContent = `$${cost.toFixed(4)} | ${calls}次 | ${tokShort}tok`;
+    costEl.title = `AI 累计成本 · 提示 ${Number(u.prompt_tokens || 0)} / 补全 ${Number(u.completion_tokens || 0)} token · 仅真实调用计费`;
+    renderLiveToggle(m);
+  }
+
+  // 8787 实盘策略总开关：三态展示，文案/可点性完全由 live_status 驱动。
+  let liveStatus = null;
+  function renderLiveToggle(m) {
+    const btn = $("liveToggleBtn");
+    if (!btn) return;
+    const ls = (m && m.live_status) || null;
+    liveStatus = ls;
+    btn.classList.remove("is-on", "is-off", "is-offline");
+    if (!ls || !ls.online) {
+      btn.textContent = "8787离线";
+      btn.title = "8787 实盘服务未连接，开关不可用" + ((ls && ls.error) ? "：" + ls.error : "");
+      btn.classList.add("is-offline");
+      btn.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    if (ls.strategy_enabled) {
+      btn.textContent = "实盘策略运行中";
+      btn.classList.add("is-on");
+      btn.title = `8787 策略总开关已开启 · dry_run=${ls.dry_run} · 持仓 ${ls.positions_count} · 熔断 ${ls.breaker_tripped}`;
+    } else {
+      btn.textContent = "实盘策略已停";
+      btn.classList.add("is-off");
+      btn.title = `8787 策略总开关已关闭 · dry_run=${ls.dry_run}${ls.dry_run ? "（DRY_RUN，不会真实下单）" : ""}`;
+    }
+  }
+
+  // 四级持仓状态 → 中文标签 + 着色 class
+  const PS_LABEL = { valid: "逻辑有效", warning: "出现警告", weakening: "逻辑明显减弱", invalid: "逻辑失效" };
+  function psBadge(st) {
+    if (!st || !st.level) return "";
+    const level = PS_LABEL[st.level] ? st.level : "valid";
+    return `<span class="ps-badge ps-${level}" title="${esc(st.reason || "")}">${PS_LABEL[level]}</span>`;
+  }
+
+  // 从 8788 只读快照里按 symbol 找对应持仓的四级状态 + TP1 保护标识（无则空串）
+  function livePositionMeta(symbol) {
+    const pos = (monitorData && Array.isArray(monitorData.sim_positions)) ? monitorData.sim_positions : [];
+    const key = String(symbol || "").replace(":USDT", "").replace("/", "");
+    const hit = pos.find(p => String(p.symbol || "").replace(":USDT", "").replace("/", "") === key)
+             || (pos.length === 1 ? pos[0] : null);
+    if (!hit) return "";
+    let h = "";
+    if (hit.position_state) h += `<div class="kv"><div><span>四级状态</span><b>${psBadge(hit.position_state)}</b></div></div>`;
+    if (hit.tp1) {
+      const net = Number(hit.tp1.expected_net_usdt || 0);
+      const netCls = net >= 0 ? "stat-pos" : "stat-neg";
+      h += `<div class="kv"><div><span>TP1 保护单</span><b class="${hit.tp1.weex_sl_verified ? "sl-verified" : "sl-unverified"}">${hit.tp1.weex_sl_verified ? "WEEX 已核对保护单" : "保护单待核对"}</b></div>
+        <div><span>整单净盈亏</span><b class="${netCls}">${net >= 0 ? "+" : ""}${fx(net, 4)} USDT</b></div></div>`;
+    }
+    return h;
+  }
   function tlLedgerItem(rec) {
     const acts = (rec.actions || []).map(a => a.action).filter(Boolean).join(" / ") || "—";
     return `<div class="tl-item"><div class="tl-time">${rec.ts ? hm(rec.ts) : "--:--"}</div><div>
@@ -1035,11 +1121,37 @@
     h += `<div class="monitor-sec"><h4>② 8788 api-sim 真实持仓</h4>`;
     h += pos.length ? pos.map(p => {
       const up = Number(p.unrealized || 0) >= 0;
-      return `<div class="monitor-row"><span>${esc(p.symbol || "—")} · ${esc(p.side || "—")} · ${esc(p.leverage || "")}x</span>
+      const ps = p.position_state ? psBadge(p.position_state) : "";
+      const tp1 = p.tp1 ? `<span class="${p.tp1.weex_sl_verified ? "sl-verified" : "sl-unverified"}">${p.tp1.weex_sl_verified ? "WEEX 已核对保护单" : "保护单待核对"}</span>` : "";
+      return `<div class="monitor-row"><span>${esc(p.symbol || "—")} · ${esc(p.side || "—")} · ${esc(p.leverage || "")}x ${ps}</span>
         <span class="mono">均价 ${fx(p.entry, 4)} · 数量 ${fx(p.qty, 6)} ·
-        <span class="${up ? "monitor-pos-up" : "monitor-pos-down"}">浮盈 ${fx(p.unrealized, 4)}</span></span></div>`;
+        <span class="${up ? "monitor-pos-up" : "monitor-pos-down"}">浮盈 ${fx(p.unrealized, 4)}</span>${tp1 ? " · " + tp1 : ""}</span></div>`;
     }).join("") : `<div class="empty">当前无模拟盘持仓</div>`;
     if (m.sim_error) h += `<div class="monitor-note">8788 快照：${esc(m.sim_error)}</div>`;
+    h += `</div>`;
+    // ④⑤⑥ 统计面板：后端暂无汇总字段时兼容空态并注明，不伪造数据
+    const st = (m && m.trade_stats) || {};
+    const has = Object.keys(st).length > 0;
+    const emptyNote = `<div class="stat-empty">后端 8788 暂未暴露汇总字段，待接入后自动展示（不影响只读联动）。</div>`;
+    const g = (k, d) => st[k] == null ? (d ?? "—") : st[k];
+    h += `<div class="monitor-sec"><h4>④ 执行概览</h4>`;
+    h += has ? `<div class="stat-grid">
+      <span class="stat-k">挂单</span><span class="stat-v">${g("orders_placed")}</span>
+      <span class="stat-k">成交</span><span class="stat-v">${g("orders_filled")}</span>
+      <span class="stat-k">撤单</span><span class="stat-v">${g("orders_cancelled")}</span>
+      <span class="stat-k">未成交</span><span class="stat-v">${g("orders_unfilled")}</span>
+      <span class="stat-k">作废</span><span class="stat-v">${g("orders_invalidated")}</span></div>` : emptyNote;
+    h += `</div>`;
+    h += `<div class="monitor-sec"><h4>⑤ 平仓方式拆解</h4>`;
+    h += has ? `<div class="stat-grid">
+      <span class="stat-k">反向平仓</span><span class="stat-v">${g("close_reverse_n")} 笔 · ${pnlFmt(g("close_reverse_pnl", 0))}</span>
+      <span class="stat-k">超时平仓</span><span class="stat-v">${g("close_timeout_n")} 笔 · ${pnlFmt(g("close_timeout_pnl", 0))}</span>
+      <span class="stat-k">止损</span><span class="stat-v">${g("close_stop_n")} 笔 · ${pnlFmt(g("close_stop_pnl", 0))}</span></div>` : emptyNote;
+    h += `</div>`;
+    h += `<div class="monitor-sec"><h4>⑥ 按方向统计</h4>`;
+    h += has ? `<div class="stat-grid">
+      <span class="stat-k">做多</span><span class="stat-v">${g("long_n")} 笔 · 胜率 ${fx(g("long_winrate", 0), 1)}% · 均 ${pnlFmt(g("long_avg_pnl", 0))}</span>
+      <span class="stat-k">做空</span><span class="stat-v">${g("short_n")} 笔 · 胜率 ${fx(g("short_winrate", 0), 1)}% · 均 ${pnlFmt(g("short_avg_pnl", 0))}</span></div>` : emptyNote;
     h += `</div>`;
     h += `<div class="monitor-sec"><h4>③ paper 账本最近 ${monitorLedger.length} 条</h4>`;
     h += monitorLedger.length ? [...monitorLedger].reverse().map(p => {
@@ -1047,8 +1159,33 @@
       return `<div class="monitor-row"><span>${p.ts ? hm(p.ts) : "--:--"} · ${esc(p.gene || "—")}</span>
         <span>${esc(acts)} · ${fx(p.return_pct)}%</span></div>`;
     }).join("") : `<div class="empty">paper_ledger 暂无记录</div>`;
-    h += `</div><div class="monitor-note">纯只读：不下单、不触碰 8787 实盘与 8788 state.json；后台 AI 默认暂停，零大模型开销。</div>`;
+    h += `</div><div class="monitor-note">展示只读；市价平仓经二次确认后仅作用于 8788 模拟盘（reduceOnly）；8787 实盘仅 GET /api/state 只读展示，顶栏「实盘开关」经二次确认后仅切 enable_strategy/disable_strategy，绝不修改 dry_run 或 state.json；不调用大模型，零 Token 开销。</div>`;
     body.innerHTML = h;
+  }
+
+  // 第4批：把 8788 收盘复核正文透传到「AI 实时分析」面板（只读展示）。
+  // 用独立 #review8788 节点，不带 .seg class，避免被 SSE 的 snapshot 清段逻辑删除；
+  // 以 bar_ts 去重，同一根 K 线不重复渲染。不碰 8777 自身的 SSE 暂停保护。
+  let lastReviewBarTs = null;
+  function renderReview8788(m) {
+    const rv = m && m.ai_review;
+    if (!rv || !rv.bar_ts || rv.bar_ts === lastReviewBarTs) return;
+    lastReviewBarTs = rv.bar_ts;
+    const pane = $("streamPane");
+    if (!pane) return;
+    pane.querySelector("#review8788")?.remove();
+    pane.querySelector("#streamEmpty")?.remove();
+    const model = String(rv.model || rv.provider || "AI").slice(0, 40);
+    const badge = `<span class="badge" style="background:rgba(129,140,248,.16);color:#a5b4fc">8788 · ${esc(model)}</span>`;
+    const state = `<span class="badge" style="background:rgba(148,163,184,.12);color:#94a3b8">${rv.ok ? "已生效" : "降级"}</span>`;
+    const summary = rv.summary ? `<div style="color:#fbbf24;font-weight:600;margin:2px 0 4px">${esc(rv.summary)}</div>` : "";
+    const text = rv.text ? `<div class="ana">${esc(rv.text)}</div>` : `<div class="empty">（复核正文为空）</div>`;
+    const el = document.createElement("div");
+    el.id = "review8788";
+    el.style.cssText = "padding:6px 0 10px;border-top:1px solid rgba(129,140,248,.2)";
+    el.innerHTML = `<div class="seg-sep">${hm(rv.bar_ts)} · <b>8788 收盘复核</b> ${badge} ${state}</div>${summary}${text}`;
+    pane.appendChild(el);
+    pane.scrollTop = pane.scrollHeight;
   }
 
   let monitorBusy = false;
@@ -1057,8 +1194,14 @@
     monitorBusy = true;
     try {
       const res = await fetch("/api/watch/monitor", { cache: "no-store" });
-      renderMonitor(await res.json());
+      const data = await res.json();
+      monitorData = data;
+      renderWeexBar(data);
+      renderMonitor(data);
+      renderReview8788(data);
     } catch (e) {
+      monitorData = { ok: false, sim_error: "只读联动服务未连接" };
+      renderWeexBar(monitorData);
       renderMonitor({ ok: false, error: "只读联动服务未连接" });
     } finally { monitorBusy = false; }
   }
@@ -1502,6 +1645,54 @@
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
   $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
+  $("marketCloseBtn").onclick = async () => {
+    // 安全防误触：浏览器二次确认，弹窗明确显示标的 + "确认市价全平"
+    const sym = (($("weexSym") && $("weexSym").textContent) || "BTCUSDT").trim();
+    if (!confirm(`确认市价全平？\n标的：${sym}\n将市价平掉 8788 模拟盘全部持仓（reduceOnly），不可撤销。`)) return;
+    try {
+      const res = await fetch("/api/watch/market-close", { method: "POST", cache: "no-store" });
+      const d = await res.json();
+      if (d.ok) {
+        toast(`市价全平已受理：${d.result || "下个 tick 执行"}`);
+        loadMonitor();
+      } else {
+        toast(`市价全平失败：${d.error || "未知错误"}`);
+      }
+    } catch (e) {
+      toast(`市价全平请求失败：${e.message || e}`);
+    }
+  };
+  $("liveToggleBtn").onclick = async () => {
+    const ls = liveStatus;
+    if (!ls || !ls.online) { toast("8787 未连接，无法切换"); return; }
+    const turningOn = !ls.strategy_enabled;
+    const dry = ls.dry_run === true;
+    // 二次确认文案随 dry_run 动态变化；绝不修改 dry_run，仅切策略总开关。
+    let msg;
+    if (turningOn) {
+      msg = dry
+        ? "确认开启 8787 策略总开关？当前 dry_run=true，不会真实下单。"
+        : "确认开启 WEEX 实盘（8787）AI 自动交易？将使用真实资金下单。";
+    } else {
+      msg = "确认暂停 8787 策略总开关？";
+    }
+    if (!confirm(msg)) return;
+    try {
+      const res = await fetch("/api/watch/live-toggle", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: turningOn }), cache: "no-store",
+      });
+      const d = await res.json();
+      if (d.ok) {
+        toast(`8787 策略总开关${turningOn ? "开启" : "暂停"}已受理（下个 tick 生效）`);
+      } else {
+        toast(`8787 开关失败：${d.error || "未知错误"}`);
+      }
+      loadMonitor();
+    } catch (e) {
+      toast(`8787 开关请求失败：${e.message || e}`);
+    }
+  };
   $("aiPill").onclick = async () => {
     if (!S || mutating) return;
     const current = view;

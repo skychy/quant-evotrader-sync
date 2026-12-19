@@ -172,6 +172,23 @@ class RiskCfg:
     exit_slippage_bps: float = 1.0          # 滑点缓冲（bps，按平仓名义计）
     exit_fee_refresh_sec: float = 3600.0    # 实际费率缓存有效期（秒）
 
+    # ---- 四级持仓状态机（默认关闭，保证 live 行为不变）------------------------
+    # 打开后每根收盘 K 线对持仓评估一次：valid 维持 / warning 仅标记 /
+    # weakening 收紧止损到结构极值 / invalid reduceOnly 平仓并撤保护单。
+    position_state_enabled: bool = False
+    position_state_lookback: int = 8        # 结构极值回看根数
+    position_state_ma_n: int = 10           # 动能均线根数
+    position_state_warn_score: float = 0.35
+    position_state_weaken_score: float = 0.60
+    position_state_invalid_score: float = 0.85
+
+    # ---- TP1 成交后"含手续费净保本" + 保护单核对（默认关闭，保证 live 行为不变）----
+    # 打开后：TP1 部分止盈成交后，用实际费率把剩余仓位止损移到净保本价
+    #   （多 entry*(1+fee_open)/(1-fee_close)，空 entry*(1-fee_open)/(1+fee_close)），
+    #   按 tickSize 向上(多)/向下(空)取整；改单后 all_algos 核对保护单生效，
+    #   记录 weex_sl_verified；核对完成后发一条精简 QQ 汇总卡片。
+    tp1_net_breakeven_enabled: bool = False
+
 
 
 @dataclass
@@ -335,6 +352,13 @@ class AICfg:
     reasoning_model: str = ""
     local_base_url: str = ""
     local_model: str = ""
+    # 成本估算单价（每百万 token，USD）。本地模型填 0；只用于展示累计金额。
+    price_prompt_per_mtok: float = 0.27
+    price_completion_per_mtok: float = 1.10
+    # 每根收盘 K 线自动 AI 复核（默认保持 False，需用户确认后再开：
+    # 打开后每个周期收盘都会触发一次 review，会计入 token 成本）。
+    # 去重按 K 线收盘时间戳，同分 30 分钟内 ai.review 自带缓存不会再烧 Token。
+    bar_review_enabled: bool = False
 
     @property
     def key(self) -> str:

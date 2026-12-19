@@ -701,6 +701,29 @@ class Broker:
     def round_price(self, symbol: str, price: float) -> float:
         return price
 
+    def price_tick(self, symbol: str) -> float:
+        """最小价格变动单位（tickSize）。默认按 pricePrecision=1 推导，子类可覆盖。"""
+        return 0.1
+
+    def round_price_tick(self, symbol: str, price: float, *, up: bool) -> float:
+        """按 tickSize 向下/向上取整（净保本止损价专用）。
+
+        多单保本价向上取整（宁可略高、真保本），空单向下取整（宁可略低）。
+        拿不到 tickSize 时回退 round_price，绝不因取整失败阻断改单。
+        """
+        try:
+            tick = float(self.price_tick(symbol))
+        except Exception:  # noqa: BLE001
+            tick = 0.0
+        if tick <= 0:
+            return self.round_price(symbol, price)
+        step = 1.0 / tick
+        if up:
+            n = int(float(price) * step + 1 - 1e-9)
+        else:
+            n = int(float(price) * step + 1e-9)
+        return round(n * tick, 10)
+
 
 # --------------------------------------------------------------------------- #
 # ccxt 系（binance / okx / bybit / gate / bitget）
@@ -999,6 +1022,15 @@ class CcxtBroker(Broker):
         except Exception:  # noqa: BLE001
             return price
 
+    def price_tick(self, symbol: str) -> float:
+        try:
+            prec = (self.ex.market(symbol).get("precision") or {}).get("price")
+            if prec and prec > 0:
+                return float(10 ** -int(prec))
+        except Exception:  # noqa: BLE001
+            pass
+        return 0.0  # 回退到 round_price
+
     # -- 错误分类 -----------------------------------------------------------
     def _call(self, fn, *args, **kwargs):
         import ccxt
@@ -1215,6 +1247,18 @@ class WeexBroker(Broker):
             spec = {}
         pp = int(_num(spec.get("pricePrecision")) or 1)
         return round(float(price), pp)
+
+    def price_tick(self, symbol: str) -> float:
+        """WEEX tickSize：优先 exchangeInfo 显式字段，否则按 pricePrecision 推导。"""
+        try:
+            spec = self.symbol_spec(symbol) or {}
+        except BrokerError:
+            spec = {}
+        tick = _num(spec.get("tickSize")) or _num(spec.get("priceTick")) or 0.0
+        if tick and tick > 0:
+            return float(tick)
+        pp = int(_num(spec.get("pricePrecision")) or 1)
+        return 10 ** -pp
 
     @staticmethod
     def _sym(symbol: str) -> str:

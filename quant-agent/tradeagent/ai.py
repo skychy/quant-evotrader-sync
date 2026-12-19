@@ -116,6 +116,12 @@ class AIConfig:
     # 本地推理节点（如 192.168.1.12:8080/v1）。留空 = 只用在线端点。
     local_base_url: str = ""
     local_model: str = ""
+    # ---- 成本估算单价（每百万 token，USD）。默认 DeepSeek 量级，可在个人中心改。
+    # 只用于累计"估算金额"展示，不影响任何交易判断；本地模型单价填 0 即可。
+    price_prompt_per_mtok: float = 0.27
+    price_completion_per_mtok: float = 1.10
+    # 每根收盘 K 线自动复核开关（默认关闭，需用户确认后开启）
+    bar_review_enabled: bool = False
 
     def resolved(self) -> dict[str, Any]:
         """补齐 provider 预设的空字段，返回最终生效的 (base_url, model)。"""
@@ -556,6 +562,76 @@ def _normalize(data: dict) -> dict:
 _REVIEW_CACHE: dict[str, tuple[float, dict]] = {}
 _REVIEW_TTL = 1800.0   # 同一份打分 30 分钟内不重复复核（省 Token）
 
+# ---- 累计成本统计（进程内；engine 负责快照到 state.json 做持久化）----------
+# 只在真正打了 /chat/completions 且拿到 usage 时累加；缓存命中零调用不计费。
+# 进程重启后由 engine 调 set_usage_baseline 从 state 恢复，避免金额归零。
+_USAGE_LOCK = threading.Lock()
+_USAGE_STATS: dict[str, Any] = {
+    "calls_count": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "estimated_cost_usd": 0.0,
+    "last_call_at": 0.0,
+}
+
+
+def usage_stats() -> dict[str, Any]:
+    """返回累计用量快照（只读拷贝）。供 engine 写入 state 并经状态 API 暴露。"""
+    with _USAGE_LOCK:
+        return dict(_USAGE_STATS)
+
+
+def set_usage_baseline(stats: dict | None) -> None:
+    """从持久化 state 恢复累计基线；只在 engine 启动/加载时调用一次。"""
+    if not isinstance(stats, dict):
+        return
+    with _USAGE_LOCK:
+        for k in ("calls_count", "prompt_tokens", "completion_tokens",
+                  "total_tokens", "estimated_cost_usd", "last_call_at"):
+            try:
+                _USAGE_STATS[k] = stats.get(k, _USAGE_STATS[k])
+            except (TypeError, ValueError):
+                pass
+
+
+def _accumulate_usage(cfg: AIConfig, usage: dict | None) -> float:
+    """把一次真实调用的 usage 计入累计器，返回本次估算金额（USD）。"""
+    usage = usage or {}
+    try:
+        pt = int(float(usage.get("prompt_tokens") or 0))
+    except (TypeError, ValueError):
+        pt = 0
+    try:
+        ct = int(float(usage.get("completion_tokens") or 0))
+    except (TypeError, ValueError):
+        ct = 0
+    try:
+        tt = int(float(usage.get("total_tokens") or 0))
+    except (TypeError, ValueError):
+        tt = 0
+    if tt <= 0:
+        tt = pt + ct
+    try:
+        pp = float(cfg.price_prompt_per_mtok)
+    except (TypeError, ValueError):
+        pp = 0.0
+    try:
+        cp = float(cfg.price_completion_per_mtok)
+    except (TypeError, ValueError):
+        cp = 0.0
+    cost = pt / 1_000_000.0 * max(pp, 0.0) + ct / 1_000_000.0 * max(cp, 0.0)
+    with _USAGE_LOCK:
+        _USAGE_STATS["calls_count"] += 1
+        _USAGE_STATS["prompt_tokens"] += pt
+        _USAGE_STATS["completion_tokens"] += ct
+        _USAGE_STATS["total_tokens"] += tt
+        _USAGE_STATS["estimated_cost_usd"] = round(
+            float(_USAGE_STATS["estimated_cost_usd"]) + cost, 6
+        )
+        _USAGE_STATS["last_call_at"] = time.time()
+    return cost
+
 
 def _review_fingerprint(scores: list[dict], measure: dict | None,
                         cfg: AIConfig) -> str:
@@ -606,6 +682,7 @@ def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
     if _hit and _hit[0] > time.time():
         cached = dict(_hit[1])
         cached["cached"] = True
+        cached["estimated_cost_usd"] = 0.0  # 缓存命中零调用，本次不计费
         return cached
     # 省 Token：复核属 reasoning 深度任务，封顶 1600（原默认可能拉到几千）
     res = _chat(c, messages, max_tokens=min(c.max_tokens or 1600, 1600))
@@ -635,13 +712,18 @@ def review(scores: list[dict], cfg: Any, measure: dict | None = None) -> dict:
             "model": res.get("model", ""), "latency_ms": res.get("latency_ms", 0),
         }
 
+    # 真实调用成功：累计 token 用量与估算金额（缓存命中路径在上方已提前 return，
+    # 不会走到这里，因此不会重复计费）
+    usage = res.get("usage") or {}
+    est_cost = _accumulate_usage(c, usage)
     out = {
         "ok": True, "degraded": False,
         "review": norm,
         "model": res.get("model", ""),
         "provider": res.get("provider", ""),
         "latency_ms": res.get("latency_ms", 0),
-        "usage": res.get("usage") or {},
+        "usage": usage,
+        "estimated_cost_usd": round(est_cost, 6),
         "error": "",
     }
     # 写入缓存（只缓存成功结果；失败下次仍重试）
