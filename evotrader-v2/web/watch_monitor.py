@@ -161,6 +161,20 @@ def paper_ledger_view(records: list[dict] | None, limit: int = LEDGER_LIMIT) -> 
     return out
 
 
+def ai_review_view(payload: dict | None) -> dict:
+    """透传 8788 的收盘复核正文（仅展示，不写不调用）。
+
+    8788 顶层 ai_review 已由引擎侧做安全白名单；这里再过滤一次，
+    缺字段不下发，前端按空态处理。
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    raw = payload.get("ai_review")
+    if not isinstance(raw, dict):
+        return {}
+    keys = ("model", "provider", "summary", "text", "ok", "bar_ts")
+    return {k: raw[k] for k in keys if k in raw}
+
+
 def trade_stats_view(payload: dict | None) -> dict:
     """透传 8788 的 trade_stats（真实聚合）；字段白名单，缺字段不下发。"""
     payload = payload if isinstance(payload, dict) else {}
@@ -208,6 +222,8 @@ def build_payload(state: dict | None, ledger: list[dict] | None,
         "paper_ledger": paper_ledger_view(ledger),
         "sim_error": str(sim_error or ""),
         "ai_usage": ai_usage_view(sim),
+        "ai_review": ai_review_view(sim),
+        "bar_review_last_ts": (sim or {}).get("bar_review_last_ts"),
         "position_state_enabled": bool((sim or {}).get("position_state_enabled", False)),
         # 执行概览 / 平仓方式 / 按方向统计：8788 快照的 trade_stats（真实聚合）透传。
         # 字段白名单；未开启/缺字段时为空 dict → 前端显示空态，不伪造数据。

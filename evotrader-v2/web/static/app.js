@@ -1135,6 +1135,31 @@
     body.innerHTML = h;
   }
 
+  // 第4批：把 8788 收盘复核正文透传到「AI 实时分析」面板（只读展示）。
+  // 用独立 #review8788 节点，不带 .seg class，避免被 SSE 的 snapshot 清段逻辑删除；
+  // 以 bar_ts 去重，同一根 K 线不重复渲染。不碰 8777 自身的 SSE 暂停保护。
+  let lastReviewBarTs = null;
+  function renderReview8788(m) {
+    const rv = m && m.ai_review;
+    if (!rv || !rv.bar_ts || rv.bar_ts === lastReviewBarTs) return;
+    lastReviewBarTs = rv.bar_ts;
+    const pane = $("streamPane");
+    if (!pane) return;
+    pane.querySelector("#review8788")?.remove();
+    pane.querySelector("#streamEmpty")?.remove();
+    const model = String(rv.model || rv.provider || "AI").slice(0, 40);
+    const badge = `<span class="badge" style="background:rgba(129,140,248,.16);color:#a5b4fc">8788 · ${esc(model)}</span>`;
+    const state = `<span class="badge" style="background:rgba(148,163,184,.12);color:#94a3b8">${rv.ok ? "已生效" : "降级"}</span>`;
+    const summary = rv.summary ? `<div style="color:#fbbf24;font-weight:600;margin:2px 0 4px">${esc(rv.summary)}</div>` : "";
+    const text = rv.text ? `<div class="ana">${esc(rv.text)}</div>` : `<div class="empty">（复核正文为空）</div>`;
+    const el = document.createElement("div");
+    el.id = "review8788";
+    el.style.cssText = "padding:6px 0 10px;border-top:1px solid rgba(129,140,248,.2)";
+    el.innerHTML = `<div class="seg-sep">${hm(rv.bar_ts)} · <b>8788 收盘复核</b> ${badge} ${state}</div>${summary}${text}`;
+    pane.appendChild(el);
+    pane.scrollTop = pane.scrollHeight;
+  }
+
   let monitorBusy = false;
   async function loadMonitor() {
     if (monitorBusy) return;
@@ -1145,6 +1170,7 @@
       monitorData = data;
       renderWeexBar(data);
       renderMonitor(data);
+      renderReview8788(data);
     } catch (e) {
       monitorData = { ok: false, sim_error: "只读联动服务未连接" };
       renderWeexBar(monitorData);

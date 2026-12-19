@@ -7000,6 +7000,21 @@ class Engine:
 
         # 快照只读取基线；拷一份再读，避免 tick 线程同时改 bl 时读到半新半旧的值
         bl = dict(self._env_baseline())
+        # 第4批：8788 收盘复核正文（只读展示白名单，供 8777 看盘面板透传）。
+        # 源 state.scoring.ai_review 可能含 usage/error 等内部字段，这里只暴露安全展示字段。
+        with self._state_lock:
+            _sc_ai = (self.state.get("scoring") or {}).get("ai_review") or {}
+            _bar_meta = (self.state.get("ai") or {}).get("bar_review") or {}
+            _bar_ts = int(_bar_meta.get("last_bar_ts") or 0)
+        _rv = _sc_ai.get("review") if isinstance(_sc_ai.get("review"), dict) else {}
+        _ai_review = {
+            "ok": bool(_sc_ai.get("ok", False)),
+            "model": str(_sc_ai.get("model") or ""),
+            "provider": str(_sc_ai.get("provider") or ""),
+            "summary": str(_sc_ai.get("summary") or _rv.get("verdict") or _sc_ai.get("error") or ""),
+            "text": str(_sc_ai.get("text") or _rv.get("advice") or _sc_ai.get("raw") or ""),
+            "bar_ts": _bar_ts,
+        }
         return {
             "symbol": self.cfg.exchange.symbol,
             "dry_run": self.cfg.runtime.dry_run,
@@ -7035,4 +7050,7 @@ class Engine:
             "tp1_net_breakeven_enabled": bool(getattr(self.cfg.risk, "tp1_net_breakeven_enabled", False)),
             # 统计面板聚合（执行概览/平仓方式/按方向，全部来自真实 closed_trades）
             "trade_stats": self.trade_stats(),
+            # 第4批：8788 收盘复核正文 + 时间戳（白名单展示字段，供 8777 看盘面板透传）
+            "ai_review": _ai_review,
+            "bar_review_last_ts": _bar_ts,
         }
