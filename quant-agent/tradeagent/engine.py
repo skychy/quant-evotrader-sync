@@ -6422,6 +6422,99 @@ class Engine:
             "open_positions": open_rows,
         }
 
+    def trade_stats(self) -> dict:
+        """统计面板聚合：执行概览 / 平仓方式 / 按方向。数据源只有真实 closed_trades。
+
+        绝不伪造：closed_trades 不记录挂单生命周期（挂单/撤单/未成交/作废），
+        这些字段据实给 0 并在 note 注明；平仓原因真实枚举只有 stop/tp/manual/
+        unknown，"反向平仓/超时平仓" 无对应记录同样据实给 0。
+        """
+        closed = self._env_closed() or []
+
+        def _num(v, d=0.0):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return d
+
+        def _pnl(t):
+            return _num(t.get("pnl_net"), _num(t.get("pnl")))
+
+        # 执行概览：只有「成交」有真实来源（每笔归档记录的 fill_count，缺省按 1 笔）
+        filled = 0
+        for t in closed:
+            fc = t.get("fill_count")
+            filled += int(_num(fc, 1)) if fc is not None else 1
+        execution = {
+            "orders_placed": 0,
+            "orders_filled": filled,
+            "orders_cancelled": 0,
+            "orders_unfilled": 0,
+            "orders_invalidated": 0,
+            "note": "成交=closed_trades 真实归档(fill_count 优先)；挂单/撤单/未成交/作废无独立流水，据实为0",
+        }
+
+        # 平仓方式：按真实 exit_kind/reason 映射；无对应枚举的类别据实为 0
+        buckets = {"reverse": {"n": 0, "pnl": 0.0}, "timeout": {"n": 0, "pnl": 0.0},
+                   "stop": {"n": 0, "pnl": 0.0}, "other": {"n": 0, "pnl": 0.0}}
+        for t in closed:
+            rk = str(t.get("exit_kind") or t.get("reason") or "")
+            if rk == "stop":
+                k = "stop"
+            elif rk in ("reverse", "reversal"):
+                k = "reverse"
+            elif rk == "timeout":
+                k = "timeout"
+            else:
+                k = "other"  # tp/tp_r/tp_partial/manual/unknown/end(回测到期)
+            buckets[k]["n"] += 1
+            buckets[k]["pnl"] += _pnl(t)
+        for b in buckets.values():
+            b["pnl"] = round(b["pnl"], 6)
+        close_reasons = {
+            "反向平仓": dict(buckets["reverse"], note="真实枚举无 reverse，据实为0"),
+            "超时平仓": dict(buckets["timeout"], note="真实枚举无 timeout，据实为0"),
+            "止损": dict(buckets["stop"], note="exit_kind/reason==stop"),
+            "其他": dict(buckets["other"], note="止盈/手动/未识别等真实归档"),
+        }
+
+        # 按方向：真实 closed_trades.side（胜率用百分数，0-100）
+        by_side = {}
+        for label, key in (("做多", "long"), ("做空", "short")):
+            rows = [t for t in closed if str(t.get("side") or "").lower() == key]
+            n = len(rows)
+            wins = sum(1 for t in rows if _pnl(t) > 0)
+            net = sum(_pnl(t) for t in rows)
+            by_side[label] = {
+                "n": n,
+                "win_rate": round(wins / n * 100, 2) if n else 0.0,
+                "avg_pnl": round(net / n, 6) if n else 0.0,
+                "net": round(net, 6),
+            }
+
+        # 嵌套结构（第3批契约） + 扁平字段（第2批前端兼容），一一对应
+        out = {"execution": execution, "close_reasons": close_reasons, "by_side": by_side}
+        out.update({
+            "orders_placed": execution["orders_placed"],
+            "orders_filled": execution["orders_filled"],
+            "orders_cancelled": execution["orders_cancelled"],
+            "orders_unfilled": execution["orders_unfilled"],
+            "orders_invalidated": execution["orders_invalidated"],
+            "close_reverse_n": close_reasons["反向平仓"]["n"],
+            "close_reverse_pnl": close_reasons["反向平仓"]["pnl"],
+            "close_timeout_n": close_reasons["超时平仓"]["n"],
+            "close_timeout_pnl": close_reasons["超时平仓"]["pnl"],
+            "close_stop_n": close_reasons["止损"]["n"],
+            "close_stop_pnl": close_reasons["止损"]["pnl"],
+            "long_n": by_side["做多"]["n"],
+            "long_winrate": by_side["做多"]["win_rate"],
+            "long_avg_pnl": by_side["做多"]["avg_pnl"],
+            "short_n": by_side["做空"]["n"],
+            "short_winrate": by_side["做空"]["win_rate"],
+            "short_avg_pnl": by_side["做空"]["avg_pnl"],
+        })
+        return out
+
     def trade_raw(self, limit: int = 100) -> dict:
         """原始流水（jsonl 尾部）。给「看日志」用，字段原样不加工。"""
         return {
@@ -6940,4 +7033,6 @@ class Engine:
             "position_state_enabled": bool(getattr(self.cfg.risk, "position_state_enabled", False)),
             # TP1 净保本开关（前端据此决定是否展示保护单核对标识）
             "tp1_net_breakeven_enabled": bool(getattr(self.cfg.risk, "tp1_net_breakeven_enabled", False)),
+            # 统计面板聚合（执行概览/平仓方式/按方向，全部来自真实 closed_trades）
+            "trade_stats": self.trade_stats(),
         }

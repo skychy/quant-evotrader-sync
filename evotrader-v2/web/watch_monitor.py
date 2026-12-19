@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""看盘页只读联动数据源（8777 冠军 + 8788 模拟盘持仓 + paper 账本）。
+"""看盘页联动数据源（8777 冠军 + 8788 模拟盘持仓 + paper 账本）。
 
 硬性约束：
-  - 全部只读；只读取本地 evolve_state.json / paper_ledger.jsonl 与 8788 GET /api/state；
+  - 读路径全部只读：本地 evolve_state.json / paper_ledger.jsonl 与 8788 GET /api/state；
   - 绝不调用任何大模型，不产生任何 token 开销；
-  - 绝不下单，绝不触碰 8787 实盘与 8788 state.json。
+  - 唯一写操作是 market_close()：经浏览器二次确认后向 8788 下发 close_all
+    （broker.close_position reduceOnly，dry_run 下拒绝执行）；仅 8788 模拟盘，
+    绝不触碰 8787 实盘，绝不直接改 state.json。
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from typing import Any
 log = logging.getLogger("web.watch_monitor")
 
 SIM_STATE_URL = "http://127.0.0.1:8788/api/state"
+SIM_COMMAND_URL = "http://127.0.0.1:8788/api/command"  # 唯一写路径：市价全平（需二次确认）
 HTTP_TIMEOUT_SEC = 8.0
 LEDGER_LIMIT = 8
 
@@ -158,6 +161,42 @@ def paper_ledger_view(records: list[dict] | None, limit: int = LEDGER_LIMIT) -> 
     return out
 
 
+def trade_stats_view(payload: dict | None) -> dict:
+    """透传 8788 的 trade_stats（真实聚合）；字段白名单，缺字段不下发。"""
+    payload = payload if isinstance(payload, dict) else {}
+    raw = payload.get("trade_stats")
+    if not isinstance(raw, dict):
+        return {}
+    keys = (
+        "execution", "close_reasons", "by_side",
+        "orders_placed", "orders_filled", "orders_cancelled", "orders_unfilled",
+        "orders_invalidated", "close_reverse_n", "close_reverse_pnl",
+        "close_timeout_n", "close_timeout_pnl", "close_stop_n", "close_stop_pnl",
+        "long_n", "long_winrate", "long_avg_pnl",
+        "short_n", "short_winrate", "short_avg_pnl",
+    )
+    return {k: raw[k] for k in keys if k in raw}
+
+
+def market_close(url: str = SIM_COMMAND_URL) -> dict:
+    """向 8788 下发 close_all 市价全平（唯一写操作；须经浏览器二次确认后调用）。
+
+    8788 /api/command 的 close_all 走 broker.close_position(reduce_only=True)，
+    dry_run 为真时 8788 会拒绝执行；回环调用免 token（服务端 _is_loopback）。
+    绝不碰 8787 实盘，绝不直接写 state.json。
+    """
+    try:
+        body = json.dumps({"cmd": "close_all", "confirmed": True}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+            doc = json.loads(resp.read().decode("utf-8", "replace"))
+        return doc if isinstance(doc, dict) else {"ok": False, "error": "响应格式异常"}
+    except Exception as exc:  # noqa: BLE001 - 平仓失败要如实回传，不吞异常
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+
 def build_payload(state: dict | None, ledger: list[dict] | None,
                   sim: dict | None, *, sim_error: str = "") -> dict:
     return {
@@ -170,9 +209,9 @@ def build_payload(state: dict | None, ledger: list[dict] | None,
         "sim_error": str(sim_error or ""),
         "ai_usage": ai_usage_view(sim),
         "position_state_enabled": bool((sim or {}).get("position_state_enabled", False)),
-        # 执行概览 / 平仓方式 / 按方向统计：8788 快照目前未暴露汇总字段。
-        # 若将来讲座端补了 payload["trade_stats"]，这里原样透传；否则空 dict → 前端显示空态。
-        "trade_stats": (sim or {}).get("trade_stats") if isinstance((sim or {}).get("trade_stats"), dict) else {},
+        # 执行概览 / 平仓方式 / 按方向统计：8788 快照的 trade_stats（真实聚合）透传。
+        # 字段白名单；未开启/缺字段时为空 dict → 前端显示空态，不伪造数据。
+        "trade_stats": trade_stats_view(sim),
     }
 
 

@@ -369,6 +369,21 @@ async def watch_monitor_api():
                             status_code=503, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/api/watch/market-close")
+async def watch_market_close():
+    """看盘页市价全平：仅 8788 模拟盘，须经前端 confirm 二次确认后调用。
+
+    透传 8788 /api/command close_all（broker.close_position reduceOnly，
+    dry_run 下 8788 拒绝执行）。绝不触碰 8787 实盘、绝不直接写 state.json。
+    """
+    try:
+        result = await run_in_threadpool(_watch_monitor.market_close)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001 - 平仓异常如实回传
+        return JSONResponse({"ok": False, "error": str(exc)[:200]},
+                            status_code=503, headers={"Cache-Control": "no-store"})
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

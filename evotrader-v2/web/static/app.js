@@ -22,6 +22,12 @@
   const mdhm = t => { const d = new Date(t * 1000); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
   const fx = (v, d = 2) => (v === null || v === undefined || v === 0 || isNaN(v)) ? "—" : Number(v).toFixed(d);
   const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  // 国内红盈绿亏：盈利(正)→红 stat-pos(var(--up))，亏损(负)→绿 stat-neg(var(--down))
+  const pnlFmt = (v, d = 2) => {
+    const n = Number(v);
+    if (!isFinite(n) || n === 0) return `<b>—</b>`;
+    return `<b class="${n > 0 ? "stat-pos" : "stat-neg"}">${n > 0 ? "+" : ""}${n.toFixed(d)}</b>`;
+  };
 
   /* ---------------- 图表 ---------------- */
   function makeChart(el, opts = {}) {
@@ -1110,14 +1116,14 @@
     h += `</div>`;
     h += `<div class="monitor-sec"><h4>⑤ 平仓方式拆解</h4>`;
     h += has ? `<div class="stat-grid">
-      <span class="stat-k">反向平仓</span><span class="stat-v">${g("close_reverse_n")} 笔 · ${fx(g("close_reverse_pnl", 0))}</span>
-      <span class="stat-k">超时平仓</span><span class="stat-v">${g("close_timeout_n")} 笔 · ${fx(g("close_timeout_pnl", 0))}</span>
-      <span class="stat-k">止损</span><span class="stat-v">${g("close_stop_n")} 笔 · ${fx(g("close_stop_pnl", 0))}</span></div>` : emptyNote;
+      <span class="stat-k">反向平仓</span><span class="stat-v">${g("close_reverse_n")} 笔 · ${pnlFmt(g("close_reverse_pnl", 0))}</span>
+      <span class="stat-k">超时平仓</span><span class="stat-v">${g("close_timeout_n")} 笔 · ${pnlFmt(g("close_timeout_pnl", 0))}</span>
+      <span class="stat-k">止损</span><span class="stat-v">${g("close_stop_n")} 笔 · ${pnlFmt(g("close_stop_pnl", 0))}</span></div>` : emptyNote;
     h += `</div>`;
     h += `<div class="monitor-sec"><h4>⑥ 按方向统计</h4>`;
     h += has ? `<div class="stat-grid">
-      <span class="stat-k">做多</span><span class="stat-v">${g("long_n")} 笔 · 胜率 ${fx(g("long_winrate", 0), 1)}% · 均 ${fx(g("long_avg_pnl", 0))}</span>
-      <span class="stat-k">做空</span><span class="stat-v">${g("short_n")} 笔 · 胜率 ${fx(g("short_winrate", 0), 1)}% · 均 ${fx(g("short_avg_pnl", 0))}</span></div>` : emptyNote;
+      <span class="stat-k">做多</span><span class="stat-v">${g("long_n")} 笔 · 胜率 ${fx(g("long_winrate", 0), 1)}% · 均 ${pnlFmt(g("long_avg_pnl", 0))}</span>
+      <span class="stat-k">做空</span><span class="stat-v">${g("short_n")} 笔 · 胜率 ${fx(g("short_winrate", 0), 1)}% · 均 ${pnlFmt(g("short_avg_pnl", 0))}</span></div>` : emptyNote;
     h += `</div>`;
     h += `<div class="monitor-sec"><h4>③ paper 账本最近 ${monitorLedger.length} 条</h4>`;
     h += monitorLedger.length ? [...monitorLedger].reverse().map(p => {
@@ -1125,7 +1131,7 @@
       return `<div class="monitor-row"><span>${p.ts ? hm(p.ts) : "--:--"} · ${esc(p.gene || "—")}</span>
         <span>${esc(acts)} · ${fx(p.return_pct)}%</span></div>`;
     }).join("") : `<div class="empty">paper_ledger 暂无记录</div>`;
-    h += `</div><div class="monitor-note">纯只读：不下单、不触碰 8787 实盘与 8788 state.json；后台 AI 默认暂停，零大模型开销。</div>`;
+    h += `</div><div class="monitor-note">展示只读；市价平仓按钮经二次确认后仅作用于 8788 模拟盘（reduceOnly），绝不触碰 8787 实盘，不直接改 state.json；不调用大模型，零 Token 开销。</div>`;
     body.innerHTML = h;
   }
 
@@ -1585,7 +1591,23 @@
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
   $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
-  $("marketCloseBtn").onclick = () => toast("市价平仓为只读占位：后端无直连路由，交易经 8788 模拟盘执行");
+  $("marketCloseBtn").onclick = async () => {
+    // 安全防误触：浏览器二次确认，弹窗明确显示标的 + "确认市价全平"
+    const sym = (($("weexSym") && $("weexSym").textContent) || "BTCUSDT").trim();
+    if (!confirm(`确认市价全平？\n标的：${sym}\n将市价平掉 8788 模拟盘全部持仓（reduceOnly），不可撤销。`)) return;
+    try {
+      const res = await fetch("/api/watch/market-close", { method: "POST", cache: "no-store" });
+      const d = await res.json();
+      if (d.ok) {
+        toast(`市价全平已受理：${d.result || "下个 tick 执行"}`);
+        loadMonitor();
+      } else {
+        toast(`市价全平失败：${d.error || "未知错误"}`);
+      }
+    } catch (e) {
+      toast(`市价全平请求失败：${e.message || e}`);
+    }
+  };
   $("aiPill").onclick = async () => {
     if (!S || mutating) return;
     const current = view;
